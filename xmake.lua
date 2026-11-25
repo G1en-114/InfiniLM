@@ -155,6 +155,15 @@ target("_infinilm")
 
 target_end()
 
+target("test_gemma4_unified_config")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_includedirs("csrc")
+    add_files("test/models/gemma4_unified/test_config.cpp")
+    add_files("csrc/models/gemma4_unified/gemma4_unified_config.cpp")
+target_end()
+
 target("test_rank_barrier")
     set_default(false)
     set_kind("binary")
