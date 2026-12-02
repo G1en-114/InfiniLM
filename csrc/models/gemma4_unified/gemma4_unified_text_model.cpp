@@ -10,12 +10,6 @@
 #include <tuple>
 
 namespace infinilm::models::gemma4_unified {
-#ifdef INFINILM_GEMMA4_METAX_KERNELS
-int metax_softcap_fp32(void *stream, const void *input, void *output, size_t count, float cap);
-int metax_softcap_fp16(void *stream, const void *input, void *output, size_t count, float cap);
-int metax_softcap_bf16(void *stream, const void *input, void *output, size_t count, float cap);
-#endif
-
 namespace {
 
 using runtime::DataType;
@@ -30,14 +24,6 @@ void submit(Runtime &runtime, const Args &...args) {
 Tensor add(Runtime &runtime, const Tensor &a, const Tensor &b) {
     auto result = Tensor::empty(runtime, a->shape(), a->dtype());
     submit<infini::ops::Add>(runtime, a, b, result);
-    return result;
-}
-
-Tensor multiply(Runtime &runtime, const Tensor &input, double value) {
-    auto scalar = Tensor::empty(runtime, {1}, input->dtype());
-    submit<infini::ops::Fill>(runtime, scalar, value, scalar);
-    auto result = Tensor::empty(runtime, input->shape(), input->dtype());
-    submit<infini::ops::Mul>(runtime, input, scalar, result);
     return result;
 }
 
@@ -144,62 +130,6 @@ Tensor TextModel::project_tied_logits(Runtime &runtime, const Tensor &hidden) co
                               std::optional<float>{}, std::optional<float>{},
                               std::optional<int>{0}, std::optional<int>{1}, logits);
     return logits;
-}
-
-Tensor softcap_logits(Runtime &runtime, const Tensor &logits, double cap) {
-    if (runtime.device().type() == runtime::Device::Type::kMetax) {
-#ifdef INFINILM_GEMMA4_METAX_KERNELS
-        if (!logits->is_contiguous() || logits->device() != runtime.device() || runtime.isGraphRecording()) {
-            throw std::invalid_argument("Gemma 4 Unified MetaX softcap requires eager contiguous device logits");
-        }
-        auto output = Tensor::empty(runtime, logits->shape(), logits->dtype());
-        auto launch = logits->dtype() == DataType::kBFloat16 ? metax_softcap_bf16
-                    : logits->dtype() == DataType::kFloat16  ? metax_softcap_fp16
-                                                             : metax_softcap_fp32;
-        infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
-        const int error = launch(runtime.stream(), logits->data(), output->data(), logits->numel(), static_cast<float>(cap));
-        if (error != 0) {
-            throw std::runtime_error("Gemma 4 Unified MetaX softcap kernel launch failed with code " + std::to_string(error));
-        }
-        return output;
-#else
-        throw std::runtime_error("Gemma 4 Unified on MetaX requires building InfiniLM with MACA_PATH set");
-#endif
-    }
-
-    auto argument = logits;
-    Tensor model_precision;
-    if (logits->dtype() != DataType::kFloat32) {
-        argument = Tensor::empty(runtime, logits->shape(), DataType::kFloat32);
-        model_precision = Tensor::empty(runtime, logits->shape(), logits->dtype());
-        submit<infini::ops::Cast>(runtime, logits, argument);
-    }
-    auto scaled = multiply(runtime, argument, 1.0 / cap);
-    if (model_precision) {
-        submit<infini::ops::Cast>(runtime, scaled, model_precision);
-        submit<infini::ops::Cast>(runtime, model_precision, argument);
-        scaled = argument;
-    }
-
-    // Evaluate tanh in FP32 and round its result in the model dtype before
-    // multiplying by the cap, as in the model reference.
-    auto doubled = multiply(runtime, scaled, 2.0);
-    auto sigmoid = Tensor::empty(runtime, logits->shape(), DataType::kFloat32);
-    submit<infini::ops::Sigmoid>(runtime, doubled, sigmoid);
-    auto twice_sigmoid = multiply(runtime, sigmoid, 2.0);
-    auto minus_one = Tensor::empty(runtime, {1}, DataType::kFloat32);
-    submit<infini::ops::Fill>(runtime, minus_one, -1.0, minus_one);
-    auto tanh = add(runtime, twice_sigmoid, minus_one);
-
-    if (!model_precision) {
-        return multiply(runtime, tanh, cap);
-    }
-    submit<infini::ops::Cast>(runtime, tanh, model_precision);
-    submit<infini::ops::Cast>(runtime, model_precision, argument);
-    auto result = multiply(runtime, argument, cap);
-    auto capped = Tensor::empty(runtime, logits->shape(), logits->dtype());
-    submit<infini::ops::Cast>(runtime, result, capped);
-    return capped;
 }
 
 } // namespace infinilm::models::gemma4_unified

@@ -85,6 +85,37 @@ void check_attention(Runtime &runtime, size_t rows, size_t length, size_t dim,
     }
 }
 
+void check_probability_rounding(Runtime &runtime) {
+    constexpr size_t dim = 16;
+    constexpr auto dtype = DataType::kBFloat16;
+    const Device cpu{Device::Type::kCpu, 0};
+    const bf16_t zero = utils::cast<bf16_t>(0.0f);
+    const bf16_t one = utils::cast<bf16_t>(1.0f);
+    std::vector<bf16_t> query(dim, zero), key(3 * dim, zero), value(3 * dim, zero);
+    query[0] = one;
+    key[dim] = utils::cast<bf16_t>(0.5703125f);
+    key[2 * dim] = utils::cast<bf16_t>(-1.203125f);
+    for (size_t column = 0; column < 3; ++column) {
+        value[column * dim + column] = one;
+    }
+    const auto input = [&](std::vector<bf16_t> &data, const Shape &shape) {
+        auto tensor = Tensor::empty(runtime, shape, dtype);
+        tensor->copy_from(runtime, Tensor::from_blob(data.data(), shape, dtype, cpu));
+        return tensor;
+    };
+    auto result = attend(runtime, input(query, {1, 1, dim}), input(key, {3, 1, dim}),
+                         input(value, {3, 1, dim}), 0, {});
+    std::vector<bf16_t> actual(dim);
+    Tensor::from_blob(actual.data(), {1, dim}, dtype, cpu)->copy_from(runtime, result);
+    // The basis vectors expose the three softmax probabilities directly.
+    const float expected[] = {0.326171875f, 0.578125f, 0.09765625f};
+    for (size_t column = 0; column < 3; ++column) {
+        if (utils::cast<float>(actual[column]) != expected[column]) {
+            throw std::runtime_error("Gemma 4 Unified softmax rounded before normalization");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -103,4 +134,5 @@ int main(int argc, char **argv) {
     check_attention<bf16_t>(*runtime, 8, 12, 256, 16, 8, 4, {{2, 9}});
     check_attention<bf16_t>(*runtime, 1, 12, 512, 16, 1, 0, {});
     check_attention<bf16_t>(*runtime, 1, 12, 256, 16, 8, 4, {});
+    check_probability_rounding(*runtime);
 }

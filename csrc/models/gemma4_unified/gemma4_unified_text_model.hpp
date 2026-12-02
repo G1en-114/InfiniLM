@@ -24,6 +24,4 @@ private:
     std::shared_ptr<layers::RMSNorm> norm_;
 };
 
-runtime::Tensor softcap_logits(runtime::Runtime &runtime, const runtime::Tensor &logits, double cap);
-
 } // namespace infinilm::models::gemma4_unified

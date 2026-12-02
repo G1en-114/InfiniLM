@@ -1,4 +1,5 @@
 #include "gemma4_unified_attention.hpp"
+#include "gemma4_unified_device_ops.hpp"
 
 #include "../../execution/submit.hpp"
 #include "runtime/runtime.hpp"
@@ -135,12 +136,15 @@ Tensor attend(Runtime &runtime, const Tensor &query, const Tensor &key, const Te
         if (count > 1 || visible_end > past_end) {
             apply_mask(runtime, scores_by_head, first_query, first_key, count, visible_columns, window, vision_ranges);
         }
+        // The reference normalizes scores in FP32 before rounding the probabilities.
+        auto probabilities = cast_on_device(runtime, scores_by_head, runtime::DataType::kFloat32);
         execution::submit<infini::ops::Softmax>(
             runtime, device_only, infini::ops::Softmax::DefaultConfig(runtime.device().type()),
-            scores_by_head, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_by_head);
-        INFINILM_TRACE_OP(CausalSoftmax, scores_by_head);
+            probabilities, int64_t{-1}, std::optional<infini::ops::DataType>{}, probabilities);
+        probabilities = cast_on_device(runtime, probabilities, query->dtype());
+        INFINILM_TRACE_OP(CausalSoftmax, probabilities);
         auto tile = Tensor::empty(runtime, {kv_heads, groups * count, head_dim}, query->dtype());
-        gemm(runtime, scores, v, tile);
+        gemm(runtime, probabilities->view({kv_heads, groups * count, visible_columns}), v, tile);
         output->narrow({{0, offset, count}})->copy_from(runtime, tile->view({query_heads, count, head_dim})->permute({1, 0, 2})->contiguous(runtime)->view({count, query_heads * head_dim}));
     }
     return output;

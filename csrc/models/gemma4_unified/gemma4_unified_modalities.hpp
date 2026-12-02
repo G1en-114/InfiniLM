@@ -35,8 +35,8 @@ private:
     size_t position_count_;
     runtime::DataType dtype_;
     runtime::Tensor pos_embedding_;
+    runtime::Tensor dense_weight_, dense_bias_;
     std::shared_ptr<PatchLayerNorm> patch_norm_, dense_norm_, position_norm_;
-    std::shared_ptr<nn::Linear> dense_;
     std::shared_ptr<MultimodalEmbedder> output_;
 };
 

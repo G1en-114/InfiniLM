@@ -1,6 +1,7 @@
 #include "../../global_state/forward_context.hpp"
 #include "../infinilm_model.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_unified_device_ops.hpp"
 #include "gemma4_unified_modalities.hpp"
 #include "gemma4_unified_text_model.hpp"
 
@@ -163,6 +164,7 @@ public:
         auto &runtime = context.require_runtime();
         cache::validate_cache_runtime(runtime, rank);
         auto next_config = config->unique_copy();
+        const auto &next_layout = static_cast<const cache::StaticKVCacheConfig &>(*next_config);
         cache_config_.reset();
         context.kv_cache_vec.clear();
         std::vector<Tensor> next;
@@ -170,7 +172,7 @@ public:
         for (const auto &layer : text_config_.layers) {
             next.push_back(cache::StaticKVCache::create_layer_kv_cache(
                 runtime, rank, layer.head_dim, layer.head_dim, layer.kv_heads, layer.kv_heads,
-                text_config_.max_position_embeddings, dtype_, *layout));
+                text_config_.max_position_embeddings, dtype_, next_layout));
         }
         context.kv_cache_vec = std::move(next);
         cache_config_ = std::move(next_config);

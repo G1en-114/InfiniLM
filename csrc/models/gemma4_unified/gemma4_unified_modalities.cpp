@@ -1,6 +1,8 @@
 #include "gemma4_unified_modalities.hpp"
+#include "gemma4_unified_device_ops.hpp"
 
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "runtime/runtime.hpp"
 
 #include <cmath>
@@ -11,11 +13,6 @@
 #include <nlohmann/json.hpp>
 
 namespace infinilm::models::gemma4_unified {
-#ifdef INFINILM_GEMMA4_METAX_KERNELS
-int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_t count);
-int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count);
-#endif
-
 namespace {
 
 using runtime::DataType;
@@ -25,30 +22,6 @@ using runtime::Tensor;
 template <class Op, class... Args>
 void submit(Runtime &runtime, const Args &...args) {
     execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly, Op::DefaultConfig(runtime.device().type()), args...);
-}
-
-Tensor cast(Runtime &runtime, const Tensor &input, DataType dtype) {
-    if (input->dtype() == dtype) {
-        return input;
-    }
-    auto output = Tensor::empty(runtime, input->shape(), dtype);
-#ifdef INFINILM_GEMMA4_METAX_KERNELS
-    if (runtime.device().type() == runtime::Device::Type::kMetax && input->dtype() == DataType::kFloat32
-        && (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16)) {
-        if (input->device() != runtime.device() || !input->is_contiguous() || runtime.isGraphRecording()) {
-            throw std::invalid_argument("Gemma 4 Unified MetaX media cast requires eager contiguous device input");
-        }
-        auto launch = dtype == DataType::kBFloat16 ? metax_cast_fp32_to_bf16 : metax_cast_fp32_to_fp16;
-        infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
-        const auto error = launch(runtime.stream(), input->data(), output->data(), input->numel());
-        if (error != 0) {
-            throw std::runtime_error("Gemma 4 Unified MetaX media cast launch failed with code " + std::to_string(error));
-        }
-        return output;
-    }
-#endif
-    submit<infini::ops::Cast>(runtime, input, output);
-    return output;
 }
 
 Tensor add(Runtime &runtime, const Tensor &a, const Tensor &b) {
@@ -113,7 +86,7 @@ Tensor MultimodalEmbedder::forward(Runtime &runtime, const Tensor &input) const 
     if (!input || input->ndim() != 2 || input->size(0) == 0 || input->size(1) != width_) {
         throw std::invalid_argument("Gemma 4 Unified multimodal projection requires [rows, feature width]");
     }
-    auto converted = cast(runtime, input, dtype_);
+    auto converted = cast_on_device(runtime, input, dtype_);
     auto normed = Tensor::empty(runtime, converted->shape(), dtype_);
     submit<infini::ops::RmsNorm>(runtime, converted, norm_scale_, epsilon_, normed);
     return projection_->forward(runtime, normed);
@@ -126,7 +99,8 @@ VisionEmbedder::VisionEmbedder(Runtime &runtime, const nlohmann::json &config, s
         throw std::invalid_argument("Gemma 4 Unified vision output projection width must match patch embedding width");
     }
     patch_norm_ = bind_child("patch_ln1", std::make_shared<PatchLayerNorm>(runtime, patch_dim_, dtype));
-    dense_ = bind_child("patch_dense", std::make_shared<nn::Linear>(runtime, patch_dim_, width_, true, dtype));
+    dense_weight_ = bind_weight("patch_dense.weight", weights::Weight(runtime, {width_, patch_dim_}, dtype));
+    dense_bias_ = bind_weight("patch_dense.bias", weights::Weight(runtime, {width_}, dtype));
     dense_norm_ = bind_child("patch_ln2", std::make_shared<PatchLayerNorm>(runtime, width_, dtype));
     position_norm_ = bind_child("pos_norm", std::make_shared<PatchLayerNorm>(runtime, width_, dtype));
     pos_embedding_ = bind_weight("pos_embedding", weights::Weight(runtime, {position_count_, 2, width_}, dtype));
@@ -142,8 +116,12 @@ Tensor VisionEmbedder::forward(Runtime &runtime, const Tensor &patches, const Te
     }
 
     const auto rows = patches->size(0);
-    auto normed = patch_norm_->forward(runtime, cast(runtime, patches, dtype_));
-    auto dense = dense_->forward(runtime, normed);
+    auto normed = patch_norm_->forward(runtime, cast_on_device(runtime, patches, dtype_));
+    // Match the reference bias epilogue by rounding after the FP32 sum.
+    auto accumulator = layers::linear::dense_projection(
+        runtime, cast_on_device(runtime, normed, DataType::kFloat32),
+        cast_on_device(runtime, dense_weight_, DataType::kFloat32), std::nullopt);
+    auto dense = cast_on_device(runtime, add(runtime, accumulator, cast_on_device(runtime, dense_bias_, DataType::kFloat32)), dtype_);
     auto hidden = dense_norm_->forward(runtime, dense);
     auto table = pos_embedding_->view({position_count_ * 2, width_});
     auto positions = Tensor::empty(runtime, {rows, 2, width_}, dtype_);

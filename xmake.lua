@@ -54,6 +54,19 @@ rule("infinilm.maca")
     end)
 rule_end()
 
+local function add_gemma4_device_ops()
+    local source = "csrc/models/gemma4_unified/gemma4_unified_device_ops.cpp"
+    if MACA_ROOT and os.isfile(path.join(MACA_ROOT, "mxgpu_llvm", "bin", "mxcc")) then
+        add_rules("infinilm.maca")
+        add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
+        add_files(source, {defines = {"INFINILM_GEMMA4_METAX_KERNELS"}})
+        add_linkdirs(path.join(MACA_ROOT, "lib"))
+        add_links("mcruntime", "mccompiler")
+    else
+        add_files(source)
+    end
+end
+
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for
 -- runtime diagnostics while optimizing every production target.
@@ -167,18 +180,9 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_text_model.cpp|models/gemma4_unified/gemma4_unified_modalities.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_device_ops.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
-    local gemma4_model_flags = {}
-    if MACA_ROOT and os.isfile(path.join(MACA_ROOT, "mxgpu_llvm", "bin", "mxcc")) then
-        add_rules("infinilm.maca")
-        add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
-        gemma4_model_flags.defines = {"INFINILM_GEMMA4_METAX_KERNELS"}
-        add_linkdirs(path.join(MACA_ROOT, "lib"))
-        add_links("mcruntime")
-    end
-    add_files("csrc/models/gemma4_unified/gemma4_unified_text_model.cpp",
-              "csrc/models/gemma4_unified/gemma4_unified_modalities.cpp", gemma4_model_flags)
+    add_gemma4_device_ops()
 
     set_installdir("python")
     on_install(function (target)
@@ -205,6 +209,7 @@ target("test_gemma4_unified_attention")
     add_includedirs("csrc")
     add_files("test/models/gemma4_unified/test_attention.cpp")
     add_files("csrc/models/gemma4_unified/gemma4_unified_attention.cpp")
+    add_gemma4_device_ops()
 target_end()
 
 target("test_rank_barrier")
