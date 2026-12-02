@@ -29,7 +29,30 @@ local MUSA_ROOT =
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
 local TORCH_LIB = os.getenv("TORCH_LIB")
+local MACA_ROOT = os.getenv("MACA_PATH")
 set_toolchains("gcc")
+
+rule("infinilm.maca")
+    set_extensions(".maca")
+    after_load(function (target)
+        local sources = target:sourcebatches()["infinilm.maca"]
+        for _, sourcefile in ipairs(sources.sourcefiles) do
+            table.insert(target:objectfiles(), target:objectfile(sourcefile))
+        end
+    end)
+    on_buildcmd_file(function (target, batchcmds, sourcefile, opt)
+        local sdk = os.getenv("MACA_PATH")
+        local objectfile = target:objectfile(sourcefile)
+        batchcmds:mkdir(path.directory(objectfile))
+        batchcmds:vrunv(path.join(sdk, "mxgpu_llvm", "bin", "mxcc"), {
+            "-x", "maca", "-std=c++17", "-O2", "-fPIC", "-I" .. path.join(sdk, "include"),
+            "-c", sourcefile, "-o", objectfile
+        })
+        batchcmds:add_depfiles(sourcefile)
+        batchcmds:set_depmtime(os.mtime(objectfile))
+        batchcmds:set_depcache(target:dependfile(objectfile))
+    end)
+rule_end()
 
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for
@@ -144,8 +167,17 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_text_model.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    local gemma4_model_flags = {}
+    if MACA_ROOT and os.isfile(path.join(MACA_ROOT, "mxgpu_llvm", "bin", "mxcc")) then
+        add_rules("infinilm.maca")
+        add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
+        gemma4_model_flags.defines = {"INFINILM_GEMMA4_METAX_KERNELS"}
+        add_linkdirs(path.join(MACA_ROOT, "lib"))
+        add_links("mcruntime")
+    end
+    add_files("csrc/models/gemma4_unified/gemma4_unified_text_model.cpp", gemma4_model_flags)
 
     set_installdir("python")
     on_install(function (target)

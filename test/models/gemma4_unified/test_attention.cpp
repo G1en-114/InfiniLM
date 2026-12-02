@@ -18,8 +18,7 @@ bool visible(size_t q, size_t k, size_t window, const std::vector<Range> &vision
     if (!window) {
         return k <= q;
     }
-    const size_t distance = std::max(q, k) - std::min(q, k);
-    if (distance >= window) {
+    if (k <= q && q - k >= window) {
         return false;
     }
     return k <= q || std::any_of(vision.begin(), vision.end(), [q, k](const Range &span) {

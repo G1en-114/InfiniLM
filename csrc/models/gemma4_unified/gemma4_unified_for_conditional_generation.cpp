@@ -1,0 +1,200 @@
+#include "../../global_state/forward_context.hpp"
+#include "../infinilm_model.hpp"
+#include "../models_registry.hpp"
+#include "gemma4_unified_modalities.hpp"
+#include "gemma4_unified_text_model.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace infinilm::models::gemma4_unified {
+namespace {
+
+using runtime::DataType;
+using runtime::Runtime;
+using runtime::Tensor;
+using Range = std::pair<size_t, size_t>;
+
+std::vector<Range> media_ranges(const std::optional<std::vector<size_t>> &offsets,
+                                const std::optional<std::vector<Tensor>> &values, size_t rows) {
+    if (!offsets && !values) {
+        return {};
+    }
+    if (!offsets || !values || offsets->size() % 2 || offsets->size() / 2 != values->size()) {
+        throw std::invalid_argument("Gemma 4 Unified requires one token range per media tensor");
+    }
+    std::vector<Range> result;
+    result.reserve(values->size());
+    size_t previous_end = 0;
+    for (size_t index = 0; index < values->size(); ++index) {
+        const size_t start = offsets->at(2 * index), end = offsets->at(2 * index + 1);
+        const auto &value = values->at(index);
+        if (!value || value->ndim() != 2 || start < previous_end || end <= start || end > rows || value->size(0) != end - start) {
+            throw std::invalid_argument("Gemma 4 Unified media ranges must be ordered and match the feature rows");
+        }
+        result.emplace_back(start, end);
+        previous_end = end;
+    }
+    return result;
+}
+
+std::vector<Range> vision_blocks(const std::vector<Range> &ranges) {
+    std::vector<Range> blocks;
+    for (const auto &range : ranges) {
+        if (!blocks.empty() && blocks.back().second == range.first) {
+            blocks.back().second = range.second;
+        } else {
+            blocks.push_back(range);
+        }
+    }
+    return blocks;
+}
+
+void validate_modalities(const std::vector<Range> &vision, const std::vector<Range> &audio) {
+    size_t image_index = 0, audio_index = 0;
+    while (image_index < vision.size() && audio_index < audio.size()) {
+        const auto &image = vision[image_index];
+        const auto &sound = audio[audio_index];
+        if (image.second <= sound.first) {
+            ++image_index;
+        } else if (sound.second <= image.first) {
+            ++audio_index;
+        } else {
+            throw std::invalid_argument("Gemma 4 Unified vision and audio token ranges overlap");
+        }
+    }
+}
+
+class Gemma4UnifiedForConditionalGeneration final : public InfinilmModel {
+public:
+    Gemma4UnifiedForConditionalGeneration(Runtime &runtime, std::shared_ptr<config::ModelConfig> config,
+                                          const engine::distributed::RankInfo &rank, backends::AttentionBackend backend,
+                                          const layers::moe::EPConfig &ep, bool use_mla)
+        : text_config_(config->get_config_json()), dtype_(config->get_dtype()) {
+        validate_runtime_construction(config, runtime, rank);
+        if (rank.world_size != 1 || ep.ep_size != 1 || use_mla || backend != backends::AttentionBackend::STATIC_ATTN) {
+            throw std::invalid_argument("Gemma 4 Unified requires one device and static attention");
+        }
+        if ((dtype_ != DataType::kFloat32 && dtype_ != DataType::kFloat16 && dtype_ != DataType::kBFloat16)
+            || config->get_kv_quant_scheme() != quantization::KVQuantAlgo::NONE) {
+            throw std::invalid_argument("Gemma 4 Unified requires floating-point weights and an unquantized KV cache");
+        }
+        model_config_ = std::move(config);
+        const auto &root = model_config_->get_config_json();
+        language_ = bind_child("model.language_model", std::make_shared<TextModel>(runtime, text_config_, dtype_));
+        if (const auto vision = root.find("vision_config"); vision != root.end() && !vision->is_null()) {
+            vision_ = bind_child("model.embed_vision", std::make_shared<VisionEmbedder>(runtime, *vision, text_config_.hidden_size, dtype_));
+        }
+        if (const auto audio = root.find("audio_config"); audio != root.end() && !audio->is_null()) {
+            const auto width = audio->at("output_proj_dims").get<int64_t>();
+            if (width <= 0 || audio->at("audio_samples_per_token").get<int64_t>() != width) {
+                throw std::invalid_argument("Gemma 4 Unified audio projection must match the raw waveform frame width");
+            }
+            audio_ = bind_child("model.embed_audio", std::make_shared<MultimodalEmbedder>(
+                                                         runtime, static_cast<size_t>(width), text_config_.hidden_size,
+                                                         audio->value("rms_norm_eps", 1e-6f), dtype_));
+        }
+        if (!text_config_.tie_word_embeddings) {
+            head_ = bind_child("lm_head", std::make_shared<nn::Linear>(
+                                              runtime, text_config_.hidden_size, text_config_.vocab_size, false, dtype_));
+        }
+    }
+
+    Output forward(const Input &input, global_state::ForwardContext &context) const override {
+        auto &runtime = context.require_runtime();
+        if (runtime.isGraphRecording() || !input.input_ids || !*input.input_ids
+            || input.input_ids.value()->ndim() != 2 || input.input_ids.value()->size(0) != 1
+            || !input.position_ids || !*input.position_ids) {
+            throw std::invalid_argument("Gemma 4 Unified requires eager single-request input and position IDs");
+        }
+        const size_t rows = input.input_ids.value()->size(1);
+        const auto &meta = context.attn_metadata;
+        if (!rows || input.position_ids.value()->numel() != rows
+            || !meta.first_past_sequence_length || !meta.first_total_sequence_length
+            || *meta.first_past_sequence_length > *meta.first_total_sequence_length
+            || *meta.first_total_sequence_length - *meta.first_past_sequence_length != rows) {
+            throw std::invalid_argument("Gemma 4 Unified received inconsistent static sequence lengths");
+        }
+        const size_t past = *meta.first_past_sequence_length;
+        auto images = media_ranges(input.visual_token_ranges, input.pixel_values, rows);
+        auto sounds = media_ranges(input.audio_token_ranges, input.audio_values, rows);
+        validate_modalities(images, sounds);
+        if ((!images.empty() && !vision_) || (!sounds.empty() && !audio_)
+            || (input.vision_position_indices ? input.vision_position_indices->size() : 0) != images.size()
+            || ((!images.empty() || !sounds.empty()) && past != 0)) {
+            throw std::invalid_argument("Gemma 4 Unified expects complete media inputs and position indices in the initial prefill");
+        }
+
+        auto hidden = language_->embed(runtime, input.input_ids.value()->view({rows}));
+        for (size_t index = 0; index < images.size(); ++index) {
+            const auto &[start, end] = images[index];
+            auto projected = vision_->forward(runtime, input.pixel_values->at(index), input.vision_position_indices->at(index));
+            hidden->narrow({{0, start, end - start}})->copy_from(runtime, projected);
+        }
+        for (size_t index = 0; index < sounds.size(); ++index) {
+            const auto &[start, end] = sounds[index];
+            auto projected = audio_->forward(runtime, input.audio_values->at(index));
+            hidden->narrow({{0, start, end - start}})->copy_from(runtime, projected);
+        }
+
+        const auto blocks = text_config_.bidirectional_vision ? vision_blocks(images) : std::vector<Range>{};
+        hidden = language_->forward(runtime, hidden, *input.position_ids, context.kv_cache_vec, past, blocks);
+        if (!input.sample_all_positions && rows > 1) {
+            hidden = hidden->narrow({{0, rows - 1, 1}});
+        }
+        auto logits = head_ ? head_->forward(runtime, hidden) : language_->project_tied_logits(runtime, hidden);
+        if (text_config_.final_logit_softcapping) {
+            logits = softcap_logits(runtime, logits, *text_config_.final_logit_softcapping);
+        }
+        return {logits->unsqueeze(0), {}};
+    }
+
+    void reset_cache(const cache::CacheConfig *config, global_state::ForwardContext &context,
+                     backends::AttentionBackend backend, const engine::distributed::RankInfo &rank) override {
+        if (!config) {
+            InfinilmModel::reset_cache(nullptr, context, backend, rank);
+            return;
+        }
+        cache::validate_backend_cache_config(config, backend);
+        const auto *layout = dynamic_cast<const cache::StaticKVCacheConfig *>(config);
+        if (!layout || layout->max_batch_size() != 1 || rank.world_size != 1) {
+            throw std::invalid_argument("Gemma 4 Unified requires a single-request static cache on one device");
+        }
+        auto &runtime = context.require_runtime();
+        cache::validate_cache_runtime(runtime, rank);
+        auto next_config = config->unique_copy();
+        context.kv_cache_vec.clear();
+        std::vector<Tensor> next;
+        next.reserve(text_config_.layers.size());
+        for (const auto &layer : text_config_.layers) {
+            next.push_back(cache::StaticKVCache::create_layer_kv_cache(
+                runtime, rank, layer.head_dim, layer.head_dim, layer.kv_heads, layer.kv_heads,
+                text_config_.max_position_embeddings, dtype_, *layout));
+        }
+        context.kv_cache_vec = std::move(next);
+        cache_config_ = std::move(next_config);
+    }
+
+private:
+    TextConfig text_config_;
+    DataType dtype_;
+    std::shared_ptr<TextModel> language_;
+    std::shared_ptr<nn::Linear> head_;
+    std::shared_ptr<VisionEmbedder> vision_;
+    std::shared_ptr<MultimodalEmbedder> audio_;
+};
+
+std::shared_ptr<config::ModelConfig> create_model_config(std::shared_ptr<config::ModelConfig> config) {
+    auto &root = config->get_config_json();
+    (void)TextConfig(root);
+    auto &text = root.at("text_config");
+    if (!text.contains("dtype") || text.at("dtype").is_null()) {
+        text["dtype"] = root.contains("dtype") ? root.at("dtype") : root.at("torch_dtype");
+    }
+    return config;
+}
+
+INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(gemma4_unified, Gemma4UnifiedForConditionalGeneration, create_model_config);
+
+} // namespace
+} // namespace infinilm::models::gemma4_unified

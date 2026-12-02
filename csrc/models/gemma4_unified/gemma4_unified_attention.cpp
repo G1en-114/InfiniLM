@@ -45,12 +45,9 @@ void apply_mask(Runtime &runtime, const Tensor &scores, size_t first_query,
             }
             auto region = Tensor::empty(
                 runtime, {query_end - query_begin, key_end - key_begin}, scores->dtype());
-            fill_mask(runtime, region);
-            const auto boundary = static_cast<int64_t>(window) + static_cast<int64_t>(query_begin)
-                                - static_cast<int64_t>(key_begin);
-            execution::submit<infini::ops::Triu>(
-                runtime, device_only, infini::ops::Triu::DefaultConfig(device),
-                region, boundary, region);
+            execution::submit<infini::ops::Fill>(
+                runtime, device_only, infini::ops::Fill::DefaultConfig(device),
+                region, 0.0, region);
             upper->narrow({{0, query_begin - first_query, query_end - query_begin},
                            {1, key_begin - first_key, key_end - key_begin}})
                 ->copy_from(runtime, region);
@@ -119,8 +116,15 @@ Tensor attend(Runtime &runtime, const Tensor &query, const Tensor &key, const Te
         const auto first_query = columns - rows + offset;
         const auto past_end = first_query + count;
         const auto first_key = window && first_query >= window ? first_query - window + 1 : 0;
-        const auto future = window && !vision_ranges.empty() ? std::min(columns - past_end, window - 1) : 0;
-        const auto visible_columns = past_end + future - first_key;
+        auto visible_end = past_end;
+        if (window) {
+            for (const auto &[begin, end] : vision_ranges) {
+                if (begin < past_end && end > first_query) {
+                    visible_end = std::max(visible_end, end);
+                }
+            }
+        }
+        const auto visible_columns = visible_end - first_key;
 
         auto q = query->narrow({{0, offset, count}})->permute({1, 0, 2})->contiguous(runtime)->view({kv_heads, groups * count, head_dim});
         auto k = key->narrow({{0, first_key, visible_columns}})->permute({1, 0, 2})->contiguous(runtime)->permute({0, 2, 1});
@@ -128,7 +132,7 @@ Tensor attend(Runtime &runtime, const Tensor &query, const Tensor &key, const Te
         auto scores = Tensor::empty(runtime, {kv_heads, groups * count, visible_columns}, query->dtype());
         gemm(runtime, q, k, scores);
         auto scores_by_head = scores->view({query_heads, count, visible_columns});
-        if (count > 1 || future) {
+        if (count > 1 || visible_end > past_end) {
             apply_mask(runtime, scores_by_head, first_query, first_key, count, visible_columns, window, vision_ranges);
         }
         execution::submit<infini::ops::Softmax>(
