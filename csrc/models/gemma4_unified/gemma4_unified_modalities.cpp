@@ -2,7 +2,6 @@
 #include "gemma4_unified_device_ops.hpp"
 
 #include "../../execution/submit.hpp"
-#include "../../layers/linear/dense.hpp"
 #include "runtime/runtime.hpp"
 
 #include <cmath>
@@ -110,18 +109,16 @@ VisionEmbedder::VisionEmbedder(Runtime &runtime, const nlohmann::json &config, s
 
 Tensor VisionEmbedder::forward(Runtime &runtime, const Tensor &patches, const Tensor &position_indices) const {
     if (!patches || patches->ndim() != 2 || patches->size(0) == 0 || patches->size(1) != patch_dim_
-        || !position_indices || position_indices->ndim() != 2 || position_indices->size(0) != patches->size(0)
+        || !position_indices || position_indices->ndim() != 2 || !position_indices->size(0)
+        || position_indices->size(0) > patches->size(0)
         || position_indices->size(1) != 2 || position_indices->dtype() != DataType::kInt64) {
         throw std::invalid_argument("Gemma 4 Unified vision requires raw patches and matching flattened position indices");
     }
 
-    const auto rows = patches->size(0);
+    const auto rows = position_indices->size(0);
     auto normed = patch_norm_->forward(runtime, cast_on_device(runtime, patches, dtype_));
-    // Match the reference bias epilogue by rounding after the FP32 sum.
-    auto accumulator = layers::linear::dense_projection(
-        runtime, cast_on_device(runtime, normed, DataType::kFloat32),
-        cast_on_device(runtime, dense_weight_, DataType::kFloat32), std::nullopt);
-    auto dense = cast_on_device(runtime, add(runtime, accumulator, cast_on_device(runtime, dense_bias_, DataType::kFloat32)), dtype_);
+    auto dense = project_patches_linear(runtime, normed, dense_weight_, dense_bias_);
+    dense = dense->narrow({{0, 0, rows}});
     auto hidden = dense_norm_->forward(runtime, dense);
     auto table = pos_embedding_->view({position_count_ * 2, width_});
     auto positions = Tensor::empty(runtime, {rows, 2, width_}, dtype_);

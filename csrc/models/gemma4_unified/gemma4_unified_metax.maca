@@ -1,13 +1,51 @@
 #include <common/maca_bfloat16.h>
 #include <common/maca_fp16.h>
+#include <mcblas/mcblasLt.h>
 #include <mcr/mc_runtime.h>
 
 #include <cmath>
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
 constexpr unsigned int threads = 256;
+
+struct PatchLinearPlan {
+    mcblasLtHandle_t handle{};
+    mcblasLtMatmulDesc_t operation{};
+    mcblasLtMatmulPreference_t preference{};
+    mcblasLtMatrixLayout_t weight{}, input{}, output{};
+
+    ~PatchLinearPlan() {
+        if (output) {
+            mcblasLtMatrixLayoutDestroy(output);
+        }
+        if (input) {
+            mcblasLtMatrixLayoutDestroy(input);
+        }
+        if (weight) {
+            mcblasLtMatrixLayoutDestroy(weight);
+        }
+        if (preference) {
+            mcblasLtMatmulPreferenceDestroy(preference);
+        }
+        if (operation) {
+            mcblasLtMatmulDescDestroy(operation);
+        }
+        if (handle) {
+            mcblasLtDestroy(handle);
+        }
+    }
+};
+
+void check_blaslt(mcblasStatus_t status, const char *operation) {
+    if (status != MCBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("Gemma 4 Unified MetaX patch linear failed while ")
+                                 + operation + " (status " + std::to_string(status) + ")");
+    }
+}
 
 __device__ float to_float(float value) { return value; }
 __device__ float to_float(__half value) { return __half2float(value); }
@@ -87,6 +125,42 @@ int metax_cast_fp16_to_fp32(void *stream, const void *input, void *output, size_
 
 int metax_cast_bf16_to_fp32(void *stream, const void *input, void *output, size_t count) {
     return launch_cast<__maca_bfloat16, float>(stream, input, output, count);
+}
+
+bool metax_patch_linear_bf16(void *stream, const void *input, const void *weight, const void *bias,
+                             void *output, size_t rows, size_t input_width, size_t output_width) {
+    PatchLinearPlan plan;
+    check_blaslt(mcblasLtCreate(&plan.handle), "creating the handle");
+    check_blaslt(mcblasLtMatmulDescCreate(&plan.operation, MCBLAS_COMPUTE_32F, MACA_R_32F), "setting the precision");
+    const auto transpose = MCBLAS_OP_T;
+    const auto epilogue = MCBLASLT_EPILOGUE_BIAS;
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)), "setting the weight transpose");
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)), "setting the bias epilogue");
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "setting the bias");
+
+    // Column-major views of the row-major input, weight and output compute Y^T = W X^T.
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.weight, MACA_R_16BF, input_width, output_width, input_width), "setting the weight layout");
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.input, MACA_R_16BF, input_width, rows, input_width), "setting the input layout");
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.output, MACA_R_16BF, output_width, rows, output_width), "setting the output layout");
+    check_blaslt(mcblasLtMatmulPreferenceCreate(&plan.preference), "setting the algorithm preference");
+    const size_t workspace_size = 0;
+    check_blaslt(mcblasLtMatmulPreferenceSetAttribute(plan.preference, MCBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                      &workspace_size, sizeof(workspace_size)),
+                 "setting the workspace limit");
+    mcblasLtMatmulHeuristicResult_t candidate{};
+    int found = 0;
+    const auto status = mcblasLtMatmulAlgoGetHeuristic(plan.handle, plan.operation, plan.weight, plan.input,
+                                                       plan.output, plan.output, plan.preference, 1, &candidate, &found);
+    if (status == MCBLAS_STATUS_NOT_SUPPORTED || (status == MCBLAS_STATUS_SUCCESS && found == 0)) {
+        return false;
+    }
+    check_blaslt(status, "selecting the algorithm");
+    const float one = 1.0f, zero = 0.0f;
+    check_blaslt(mcblasLtMatmul(plan.handle, plan.operation, &one, weight, plan.weight, input, plan.input, &zero,
+                                output, plan.output, output, plan.output, &candidate.algo, nullptr, 0,
+                                static_cast<mcStream_t>(stream)),
+                 "submitting the projection");
+    return true;
 }
 
 } // namespace infinilm::models::gemma4_unified

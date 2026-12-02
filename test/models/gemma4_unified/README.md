@@ -19,7 +19,8 @@ described in `third_party/InfiniCore/README.md`. The C500 validation used MACA
 ```
 
 Set `MACA_PATH` to the SDK directory when building InfiniLM. Xmake uses
-`$MACA_PATH/mxgpu_llvm/bin/mxcc` for the model's device softcap and input casts.
+`$MACA_PATH/mxgpu_llvm/bin/mxcc` for the model's device softcap and casts.
+The BF16 patch linear uses the MACA BLASLt bias epilogue.
 Use the same C++ ABI as the installed PyTorch and provider stack.
 
 ```sh
@@ -55,8 +56,9 @@ python "$TEST/compare_modalities.py" "$CKPT" comparison-modalities.json \
 The native comparison reports the exact token IDs for each prompt and exits
 nonzero on a divergence. The two media fixtures use a deterministic diagram and
 waveform processed by the checkpoint's Transformers processor. Host preparation
-selects valid rows and locates prompt placeholders. The native worker casts
-and projects media on the device.
+locates prompt placeholders and identifies valid rows. The vision path keeps
+the processor's padded row count through the first projection to preserve its
+GEMM shape. The worker casts and projects media on the device.
 
 ## Performance and device trace
 
@@ -81,17 +83,17 @@ python "$TEST/benchmark.py" "$CKPT" text-shape.json \
 Official scoring requires the organizer's fixed inputs and a C550.
 
 The detailed operator trace shows device ownership for each operand.
-The MACA trace includes the model's device casts and BF16 logit softcap.
+The MACA trace includes the model's device casts, BF16 logit softcap and
+patch linear.
 This eager baseline uses single-request static KV caches on one device.
 
 ## C500 validation status
 
 The official checkpoint loaded on a MetaX C500 with a 32 GB allocation.
 The fixed local suite used Transformers 5.15.0 in BF16 with eager attention and
-one request per run. The audio fixture matched all 16 generated tokens.
+one request per run. The image and audio fixtures each matched all 16 generated
+tokens.
 Nineteen of 20 text prompts matched their complete greedy sequences.
 The remaining text sequence first diverged at generated token 14, where the
-two leading reference logits were both 14.875. The image fixture first diverged
-at generated token 5. The reference selected token 44665 with a logit of
-24.125, and InfiniLM selected token 1131 with a logit of 24.5.
-The text and image suites remain open for exact-match acceptance.
+two leading reference logits were both 14.875. Exact-match acceptance remains
+open for the text suite and for the full suite on C550.
