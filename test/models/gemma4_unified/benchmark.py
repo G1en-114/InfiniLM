@@ -6,6 +6,7 @@ import statistics
 import time
 from pathlib import Path
 
+import torch
 from compare_modalities import make_inputs
 from infinilm import _core
 from infinilm.cache import StaticKVCacheConfig
@@ -34,6 +35,13 @@ def cases(checkpoint):
         yield name, pack_gemma4_unified_inputs(processed, config)
 
 
+def device_memory(device):
+    if device.type not in {"metax", "cuda"} or not torch.cuda.is_available():
+        return None
+    free, total = torch.cuda.mem_get_info(device.index)
+    return {"free_bytes": free, "total_bytes": total}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -48,13 +56,16 @@ def main():
 
     examples = list(cases(args.checkpoint))
     max_prompt = max(data["input_ids"].shape[1] for _, data in examples)
+    device = _core.device(args.device)
+    before_load = device_memory(device)
     engine = InferEngine(
         str(args.checkpoint),
-        device=_core.device(args.device),
+        device=device,
         attention_backend="static-attn",
         cache_config=StaticKVCacheConfig(max_cache_len=max_prompt + args.new_tokens),
     )
     load_model_state_dict_by_file(engine, str(args.checkpoint), engine.dtype)
+    after_load = device_memory(device)
     generation = GenerationConfig(
         max_new_tokens=args.new_tokens, stop_on_eos=False, top_k=1, top_p=1.0
     )
@@ -80,6 +91,7 @@ def main():
             "latency_seconds": elapsed,
             "median_output_tokens_per_second": args.new_tokens
             / statistics.median(elapsed),
+            "device_memory": device_memory(device),
         }
 
     args.output.write_text(
@@ -91,6 +103,8 @@ def main():
                 "new_tokens": args.new_tokens,
                 "warmup": args.warmup,
                 "repeats": args.repeats,
+                "device_memory_before_load": before_load,
+                "device_memory_after_load": after_load,
                 "results": results,
             },
             indent=2,
