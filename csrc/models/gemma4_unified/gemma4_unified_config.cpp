@@ -74,6 +74,32 @@ TextConfig::TextConfig(const nlohmann::json &config) {
     const auto &text = config.at("text_config");
     max_position_embeddings = positive_size(text, "max_position_embeddings");
     query_heads = positive_size(text, "num_attention_heads");
+    hidden_size = positive_size(text, "hidden_size");
+    intermediate_size = positive_size(text, "intermediate_size");
+    vocab_size = positive_size(text, "vocab_size");
+    rms_norm_eps = text.value("rms_norm_eps", 1e-6);
+    if (!std::isfinite(rms_norm_eps) || rms_norm_eps <= 0) {
+        throw std::invalid_argument("invalid Gemma 4 Unified RMSNorm epsilon");
+    }
+    if (const auto cap = text.find("final_logit_softcapping"); cap != text.end() && !cap->is_null()) {
+        const double value = cap->get<double>();
+        if (!std::isfinite(value) || value <= 0) {
+            throw std::invalid_argument("invalid Gemma 4 Unified final logit softcap");
+        }
+        final_logit_softcapping = value;
+    }
+    attention_bias = text.value("attention_bias", false);
+    tie_word_embeddings = config.value("tie_word_embeddings", text.value("tie_word_embeddings", true));
+    const auto attention_mode = text.value("use_bidirectional_attention", nlohmann::json("vision"));
+    if (!attention_mode.is_null() && attention_mode != "vision") {
+        throw std::invalid_argument("unsupported Gemma 4 Unified bidirectional attention mode");
+    }
+    bidirectional_vision = attention_mode == "vision";
+    if (text.value("hidden_activation", std::string("gelu_pytorch_tanh")) != "gelu_pytorch_tanh"
+        || text.value("hidden_size_per_layer_input", 0) != 0 || text.value("enable_moe_block", false)
+        || text.value("num_kv_shared_layers", 0) != 0 || text.value("use_double_wide_mlp", false)) {
+        throw std::invalid_argument("unsupported Gemma 4 Unified decoder configuration");
+    }
     const auto num_layers = positive_size(text, "num_hidden_layers");
     const auto layer_types = text.at("layer_types").get<std::vector<std::string>>();
     if (layer_types.size() != num_layers) {

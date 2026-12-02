@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
@@ -22,6 +23,14 @@ struct AttentionConfig {
 struct TextConfig {
     size_t max_position_embeddings;
     size_t query_heads;
+    size_t hidden_size;
+    size_t intermediate_size;
+    size_t vocab_size;
+    double rms_norm_eps;
+    std::optional<double> final_logit_softcapping;
+    bool attention_bias;
+    bool tie_word_embeddings;
+    bool bidirectional_vision;
     std::vector<AttentionConfig> layers;
 
     explicit TextConfig(const nlohmann::json &config);

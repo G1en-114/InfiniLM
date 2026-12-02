@@ -99,6 +99,10 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
+        std::optional<std::vector<infinilm::runtime::Tensor>> vision_position_indices;
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_values;
+        std::optional<std::vector<size_t>> audio_token_ranges;
+
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
             ForwardContext &forward_context,

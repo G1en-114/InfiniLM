@@ -448,6 +448,9 @@ InferEngine::Input::to_model_input(
             : to_device(target_hidden_states),
         sample_all_positions};
     input.logical_kv_upper_bound = logical_kv_upper_bound;
+    input.vision_position_indices = to_device_vec(vision_position_indices);
+    input.audio_values = to_device_vec(audio_values);
+    input.audio_token_ranges = audio_token_ranges;
 
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {

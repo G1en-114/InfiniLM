@@ -1,0 +1,92 @@
+#include <common/maca_bfloat16.h>
+#include <common/maca_fp16.h>
+#include <mcr/mc_runtime.h>
+
+#include <cmath>
+#include <cstddef>
+
+namespace {
+
+constexpr unsigned int threads = 256;
+
+__device__ float to_float(float value) { return value; }
+__device__ float to_float(__half value) { return __half2float(value); }
+__device__ float to_float(__maca_bfloat16 value) { return __bfloat162float(value); }
+
+template <class T>
+__device__ T from_float(float value);
+
+template <>
+__device__ float from_float<float>(float value) { return value; }
+
+template <>
+__device__ __half from_float<__half>(float value) { return __float2half_rn(value); }
+
+template <>
+__device__ __maca_bfloat16 from_float<__maca_bfloat16>(float value) { return __float2bfloat16(value); }
+
+template <class T>
+__global__ void softcap(const T *input, T *output, size_t count, float cap) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const T scaled = from_float<T>(to_float(input[index]) / cap);
+        const T squashed = from_float<T>(tanhf(to_float(scaled)));
+        output[index] = from_float<T>(to_float(squashed) * cap);
+    }
+}
+
+template <class T>
+int launch(void *stream, const void *input, void *output, size_t count, float cap) {
+    softcap<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const T *>(input), static_cast<T *>(output), count, cap);
+    return static_cast<int>(mcGetLastError());
+}
+
+template <class Input, class Output>
+__global__ void cast_elements(const Input *input, Output *output, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = from_float<Output>(to_float(input[index]));
+    }
+}
+
+template <class Input, class Output>
+int launch_cast(void *stream, const void *input, void *output, size_t count) {
+    cast_elements<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const Input *>(input), static_cast<Output *>(output), count);
+    return static_cast<int>(mcGetLastError());
+}
+
+} // namespace
+
+namespace infinilm::models::gemma4_unified {
+
+int metax_softcap_fp32(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<float>(stream, input, output, count, cap);
+}
+
+int metax_softcap_fp16(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<__half>(stream, input, output, count, cap);
+}
+
+int metax_softcap_bf16(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<__maca_bfloat16>(stream, input, output, count, cap);
+}
+
+int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<float, __half>(stream, input, output, count);
+}
+
+int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<float, __maca_bfloat16>(stream, input, output, count);
+}
+
+int metax_cast_fp16_to_fp32(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__half, float>(stream, input, output, count);
+}
+
+int metax_cast_bf16_to_fp32(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__maca_bfloat16, float>(stream, input, output, count);
+}
+
+} // namespace infinilm::models::gemma4_unified
