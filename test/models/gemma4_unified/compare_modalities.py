@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 from reference_text import load_reference_model
 from transformers import AutoProcessor
+from transformers import __version__ as transformers_version
 
 
 def make_inputs(checkpoint):
@@ -60,7 +61,14 @@ def record_reference(args):
             "generated_ids": prediction[0, inputs.input_ids.shape[-1] :].tolist(),
         }
         print(modality, cases[modality]["generated_ids"], flush=True)
-    return {"max_new_tokens": args.new_tokens, "cases": cases}
+    return {
+        "checkpoint": args.checkpoint.name,
+        "transformers": transformers_version,
+        "torch": torch.__version__,
+        "reference_device": args.device,
+        "max_new_tokens": args.new_tokens,
+        "cases": cases,
+    }
 
 
 def compare_native(args):
@@ -71,6 +79,10 @@ def compare_native(args):
     from infinilm.processors.gemma4_unified_processor import pack_gemma4_unified_inputs
 
     reference = json.loads(args.reference.read_text())
+    revision = reference.get("checkpoint")
+    if revision is not None and revision != args.checkpoint.name:
+        raise ValueError("the media reference was recorded for a different checkpoint")
+    reference["infinilm_device"] = args.device
     max_new_tokens = reference["max_new_tokens"]
     config = json.loads((args.checkpoint / "config.json").read_text())
     max_cache_len = max(len(case["input_ids"]) for case in reference["cases"].values())
@@ -110,6 +122,8 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--new-tokens", type=int, default=16)
     args = parser.parse_args()
+    if args.new_tokens <= 0:
+        parser.error("--new-tokens must be positive")
     result = compare_native(args) if args.reference else record_reference(args)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     if args.reference and not all(case["match"] for case in result["cases"].values()):

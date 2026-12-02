@@ -45,7 +45,7 @@ def pack_gemma4_unified_inputs(processed, config):
         if pixels.ndim != 3 or positions.shape != (*pixels.shape[:2], 2):
             raise ValueError("Gemma 4 Unified image patches and coordinates disagree")
         limit = config["vision_config"]["mm_posemb_size"]
-        patches, indices = [], []
+        patches, indices, lengths = [], [], []
         for image, coordinates in zip(pixels, positions):
             valid = (coordinates != -1).any(dim=-1)
             coordinates = coordinates[valid]
@@ -53,13 +53,15 @@ def pack_gemma4_unified_inputs(processed, config):
                 raise ValueError(
                     "Gemma 4 Unified image coordinates exceed the positional table"
                 )
-            patches.append(image[valid])
+            # Keep the reference projection's full matrix extent. Place valid
+            # rows first so the projected prefix matches the image placeholders.
+            order = (~valid).long().argsort(stable=True)
+            patches.append(image[order])
+            lengths.append(len(coordinates))
             flattened = 2 * coordinates
             flattened[:, 1] += 1
             indices.append(_core.from_torch(flattened))
-        result["visual_token_ranges"] = _ranges(
-            ids, config["image_token_id"], [len(image) for image in patches]
-        )
+        result["visual_token_ranges"] = _ranges(ids, config["image_token_id"], lengths)
         result["pixel_values"] = [_core.from_torch(image) for image in patches]
         result["vision_position_indices"] = indices
     elif "image_token_id" in config and (ids == config["image_token_id"]).any():

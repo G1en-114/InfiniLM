@@ -54,7 +54,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--new-tokens", type=int, default=16)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=1)
     args = parser.parse_args()
     if args.new_tokens <= 0 or args.batch_size <= 0:
         parser.error("--new-tokens and --batch-size must be positive")
@@ -108,6 +108,7 @@ def main():
         "dtype": "bfloat16",
         "attention": "eager",
         "device": args.device,
+        "batch_size": args.batch_size,
         "max_new_tokens": args.new_tokens,
         "cases": cases,
     }

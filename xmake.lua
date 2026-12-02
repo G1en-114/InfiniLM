@@ -61,7 +61,7 @@ local function add_gemma4_device_ops()
         add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
         add_files(source, {defines = {"INFINILM_GEMMA4_METAX_KERNELS"}})
         add_linkdirs(path.join(MACA_ROOT, "lib"))
-        add_links("mcruntime", "mccompiler")
+        add_links("mcruntime", "mccompiler", "mcblasLt")
     else
         add_files(source)
     end

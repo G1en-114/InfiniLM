@@ -296,11 +296,13 @@ def load_model_state_dict_by_file(
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
-    parameter_dtypes = {
-        name: infinicore.Tensor(parameter).dtype
-        for parameters in model.state_dict()
-        for name, parameter in parameters.items()
-    }
+    parameter_dtypes = {}
+    gemma_shapes = {}
+    for parameters in model.state_dict():
+        for name, parameter in parameters.items():
+            parameter_dtypes[name] = infinicore.Tensor(parameter).dtype
+            if is_gemma4_unified:
+                gemma_shapes[name] = tuple(parameter.shape)
     dist_config = getattr(model, "distributed_config", None)
     is_pipeline_parallel = dist_config is not None and dist_config.pp_size > 1
     scale_emb = _get_scale_emb(model_path)
@@ -398,14 +400,14 @@ def load_model_state_dict_by_file(
         if is_bin:
             raise ValueError("Gemma 4 Unified requires a safetensors checkpoint")
 
-        def gemma_shard_keys():
+        def gemma_shard_shapes():
             for file_path in file_list:
                 with SafeTensorsMmap(file_path) as shard:
-                    yield shard.tensors.keys()
+                    yield {name: entry.shape for name, entry in shard.tensors.items()}
 
-        gemma_checkpoint.validate_keys(
-            gemma_shard_keys(),
-            model_keys,
+        gemma_checkpoint.validate_metadata(
+            gemma_shard_shapes(),
+            {name: gemma_shapes[name] for name in model_keys},
             tied_embeddings=tie_word_embeddings,
             pipeline_parallel=is_pipeline_parallel,
         )

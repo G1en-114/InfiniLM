@@ -48,6 +48,7 @@ def main():
     result = {
         "checkpoint": reference["checkpoint"],
         "transformers": reference["transformers"],
+        "reference_batch_size": reference.get("batch_size"),
         "device": args.device,
         "exact_matches": matches,
         "total": len(cases),

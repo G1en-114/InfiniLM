@@ -1,6 +1,7 @@
 #include "gemma4_unified_device_ops.hpp"
 
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "runtime/runtime.hpp"
 
 #include <stdexcept>
@@ -12,12 +13,11 @@ int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_
 int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count);
 int metax_cast_fp16_to_fp32(void *stream, const void *input, void *output, size_t count);
 int metax_cast_bf16_to_fp32(void *stream, const void *input, void *output, size_t count);
-#endif
-
-#ifdef INFINILM_GEMMA4_METAX_KERNELS
 int metax_softcap_fp32(void *stream, const void *input, void *output, size_t count, float cap);
 int metax_softcap_fp16(void *stream, const void *input, void *output, size_t count, float cap);
 int metax_softcap_bf16(void *stream, const void *input, void *output, size_t count, float cap);
+bool metax_patch_linear_bf16(void *stream, const void *input, const void *weight, const void *bias,
+                             void *output, size_t rows, size_t input_width, size_t output_width);
 #endif
 
 namespace {
@@ -114,6 +114,31 @@ Tensor softcap_logits(Runtime &runtime, const Tensor &logits, double cap) {
     submit<infini::ops::Add>(runtime, twice_sigmoid, minus_one, tanh);
     tanh = cast_on_device(runtime, cast_on_device(runtime, tanh, logits->dtype()), DataType::kFloat32);
     return cast_on_device(runtime, multiply(runtime, tanh, cap), logits->dtype());
+}
+
+Tensor project_patches_linear(Runtime &runtime, const Tensor &input, const Tensor &weight, const Tensor &bias) {
+    layers::linear::validate_projection(runtime, input, weight, bias, input->dtype(), false);
+#ifdef INFINILM_GEMMA4_METAX_KERNELS
+    if (runtime.device().type() == runtime::Device::Type::kMetax && input->dtype() == DataType::kBFloat16) {
+        if (input->ndim() != 2 || !input->is_contiguous() || !weight->is_contiguous()
+            || !bias->is_contiguous() || runtime.isGraphRecording()) {
+            throw std::invalid_argument("Gemma 4 Unified MetaX patch linear requires eager contiguous tensors");
+        }
+        auto output = Tensor::empty(runtime, {input->size(0), weight->size(0)}, input->dtype());
+        infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
+        if (metax_patch_linear_bf16(runtime.stream(), input->data(), weight->data(), bias->data(),
+                                    output->data(), input->size(0), input->size(1), weight->size(0))) {
+            return output;
+        }
+    }
+#endif
+    // Preserve the linear bias epilogue by rounding after the FP32 sum.
+    auto accumulator = layers::linear::dense_projection(
+        runtime, cast_on_device(runtime, input, DataType::kFloat32),
+        cast_on_device(runtime, weight, DataType::kFloat32), std::nullopt);
+    auto result = Tensor::empty(runtime, accumulator->shape(), DataType::kFloat32);
+    submit<infini::ops::Add>(runtime, accumulator, cast_on_device(runtime, bias, DataType::kFloat32), result);
+    return cast_on_device(runtime, result, input->dtype());
 }
 
 } // namespace infinilm::models::gemma4_unified

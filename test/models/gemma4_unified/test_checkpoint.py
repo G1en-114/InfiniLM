@@ -11,7 +11,7 @@ _checkpoint = runpy.run_path(
     )
 )
 remap_weights = _checkpoint["remap_weights"]
-validate_keys = _checkpoint["validate_keys"]
+validate_metadata = _checkpoint["validate_metadata"]
 EMBED_TOKENS = _checkpoint["EMBED_TOKENS"]
 LM_HEAD = _checkpoint["LM_HEAD"]
 
@@ -40,39 +40,56 @@ class Gemma4UnifiedCheckpointTest(unittest.TestCase):
         )
 
     def test_tied_head_can_be_omitted_from_checkpoint(self):
-        validate_keys(
-            [[PUBLISHED_VISION, PUBLISHED_PROJECTION], [EMBED_TOKENS]],
-            [NATIVE_VISION, NATIVE_PROJECTION, EMBED_TOKENS, LM_HEAD],
+        validate_metadata(
+            [
+                {PUBLISHED_VISION: (12,), PUBLISHED_PROJECTION: (8, 6)},
+                {EMBED_TOKENS: (16, 8)},
+            ],
+            {
+                NATIVE_VISION: (12,),
+                NATIVE_PROJECTION: (8, 6),
+                EMBED_TOKENS: (16, 8),
+                LM_HEAD: (16, 8),
+            },
             tied_embeddings=True,
             pipeline_parallel=False,
         )
         with self.assertRaisesRegex(ValueError, r"missing=.*lm_head.weight"):
-            validate_keys(
-                [[EMBED_TOKENS]],
-                [EMBED_TOKENS, LM_HEAD],
+            validate_metadata(
+                [{EMBED_TOKENS: (16, 8)}],
+                {EMBED_TOKENS: (16, 8), LM_HEAD: (16, 8)},
                 tied_embeddings=False,
                 pipeline_parallel=False,
             )
 
     def test_reject_duplicate_and_unexpected_checkpoint_keys(self):
         for shards in (
-            [[PUBLISHED_VISION, NATIVE_VISION]],
-            [[PUBLISHED_VISION], [NATIVE_VISION]],
+            [{PUBLISHED_VISION: (12,), NATIVE_VISION: (12,)}],
+            [{PUBLISHED_VISION: (12,)}, {NATIVE_VISION: (12,)}],
         ):
             with (
                 self.subTest(shards=shards),
                 self.assertRaisesRegex(ValueError, "Duplicate"),
             ):
-                validate_keys(
+                validate_metadata(
                     shards,
-                    [NATIVE_VISION],
+                    {NATIVE_VISION: (12,)},
                     tied_embeddings=True,
                     pipeline_parallel=False,
                 )
         with self.assertRaisesRegex(ValueError, r"unexpected=.*lm_head.weight"):
-            validate_keys(
-                [[EMBED_TOKENS, LM_HEAD]],
-                [EMBED_TOKENS],
+            validate_metadata(
+                [{EMBED_TOKENS: (16, 8), LM_HEAD: (16, 8)}],
+                {EMBED_TOKENS: (16, 8)},
+                tied_embeddings=True,
+                pipeline_parallel=False,
+            )
+
+    def test_reject_wrong_shape_after_mapping_checkpoint_key(self):
+        with self.assertRaisesRegex(ValueError, r"shape.*patch_ln1\.weight"):
+            validate_metadata(
+                [{PUBLISHED_VISION: (2, 6)}],
+                {NATIVE_VISION: (12,)},
                 tied_embeddings=True,
                 pipeline_parallel=False,
             )

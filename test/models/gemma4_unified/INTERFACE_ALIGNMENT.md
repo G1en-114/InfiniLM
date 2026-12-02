@@ -14,13 +14,16 @@
 | 官方 (`Gemma4UnifiedVisionEmbedder`) | 本实现 (`VisionEmbedder`) | 说明 |
 |---|---|---|
 | `patch_ln1`（`nn.LayerNorm(patch_dim)`） | `patch_norm_`（`PatchLayerNorm`，同名 `patch_ln1`） | 1:1 |
-| `patch_dense`（`nn.Linear(patch_dim, mm_embed_dim)`） | `dense_weight_`/`dense_bias_`（`patch_dense.weight/bias`） | 1:1；本实现用 FP32 累加后再 round，匹配官方 bias epilogue 的数值行为（见代码注释） |
+| `patch_dense`（`nn.Linear(patch_dim, mm_embed_dim)`） | `project_patches_linear` 和 `patch_dense.weight/bias` | MetaX BF16 通过 BLASLt 在 FP32 中加 bias 再舍入。通用路径用 FP32 GEMM 和逐元素相加实现同一语义。 |
 | `patch_ln2` | `dense_norm_`（同名 `patch_ln2`） | 1:1 |
 | `pos_embedding`（shape `(mm_posemb_size, 2, mm_embed_dim)`） + 按 `image_position_ids` gather 后沿轴求和 | `pos_embedding_`（同 shape）+ `Embedding` 算子 gather 后 `x+y` | 1:1，坐标语义相同（`-1,-1` 表示 padding patch） |
 | `pos_norm` | `position_norm_`（同名 `pos_norm`） | 1:1 |
 | `self.multimodal_embedder = Gemma4UnifiedMultimodalEmbedder(...)` | `output_`（`multimodal_embedder`，类型 `MultimodalEmbedder`） | 1:1，见第 2 节 |
 
 Pipeline 顺序完全一致：`patch_ln1 → patch_dense → patch_ln2 → +pos_embedding → pos_norm → multimodal_embedder`。
+
+输入保留 Transformers processor 输出的 patch 总行数，含 padding。第一层
+线性投影沿用该矩阵形状，之后仅对有效行计算位置编码并替换文本序列中的占位符。
 
 ## 2. 统一 multimodal 投影（vision 和 audio 共用）
 

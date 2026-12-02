@@ -17,7 +17,8 @@ using runtime::Tensor;
 using Range = std::pair<size_t, size_t>;
 
 std::vector<Range> media_ranges(const std::optional<std::vector<size_t>> &offsets,
-                                const std::optional<std::vector<Tensor>> &values, size_t rows) {
+                                const std::optional<std::vector<Tensor>> &values, size_t rows,
+                                bool allow_padding = false) {
     if (!offsets && !values) {
         return {};
     }
@@ -30,7 +31,8 @@ std::vector<Range> media_ranges(const std::optional<std::vector<size_t>> &offset
     for (size_t index = 0; index < values->size(); ++index) {
         const size_t start = offsets->at(2 * index), end = offsets->at(2 * index + 1);
         const auto &value = values->at(index);
-        if (!value || value->ndim() != 2 || start < previous_end || end <= start || end > rows || value->size(0) != end - start) {
+        if (!value || value->ndim() != 2 || start < previous_end || end <= start || end > rows
+            || value->size(0) < end - start || (!allow_padding && value->size(0) != end - start)) {
             throw std::invalid_argument("Gemma 4 Unified media ranges must be ordered and match the feature rows");
         }
         result.emplace_back(start, end);
@@ -117,7 +119,7 @@ public:
             throw std::invalid_argument("Gemma 4 Unified received inconsistent static sequence lengths");
         }
         const size_t past = *meta.first_past_sequence_length;
-        auto images = media_ranges(input.visual_token_ranges, input.pixel_values, rows);
+        auto images = media_ranges(input.visual_token_ranges, input.pixel_values, rows, true);
         auto sounds = media_ranges(input.audio_token_ranges, input.audio_values, rows);
         validate_modalities(images, sounds);
         if ((!images.empty() && !vision_) || (!sounds.empty() && !audio_)
@@ -129,7 +131,11 @@ public:
         auto hidden = language_->embed(runtime, input.input_ids.value()->view({rows}));
         for (size_t index = 0; index < images.size(); ++index) {
             const auto &[start, end] = images[index];
-            auto projected = vision_->forward(runtime, input.pixel_values->at(index), input.vision_position_indices->at(index));
+            const auto &positions = input.vision_position_indices->at(index);
+            if (!positions || positions->ndim() != 2 || positions->size(0) != end - start) {
+                throw std::invalid_argument("Gemma 4 Unified image positions must match the prompt placeholders");
+            }
+            auto projected = vision_->forward(runtime, input.pixel_values->at(index), positions);
             hidden->narrow({{0, start, end - start}})->copy_from(runtime, projected);
         }
         for (size_t index = 0; index < sounds.size(); ++index) {
