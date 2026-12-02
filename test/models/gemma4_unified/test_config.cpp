@@ -19,6 +19,12 @@ void require(bool condition, const char *message) {
 void check_geometry(const TextConfig &config) {
     require(config.max_position_embeddings == 262144, "incorrect context length");
     require(config.query_heads == 16, "incorrect query head count");
+    require(config.hidden_size == 3840 && config.intermediate_size == 15360 && config.vocab_size == 262144,
+            "incorrect decoder dimensions");
+    require(config.rms_norm_eps == 1e-6 && config.final_logit_softcapping == 30.0,
+            "incorrect normalization or softcap configuration");
+    require(config.bidirectional_vision && config.tie_word_embeddings && !config.attention_bias,
+            "incorrect attention or embedding flags");
 
     const auto &sliding = config.layers.at(0);
     require(sliding.head_dim == 256 && sliding.kv_heads == 8 && sliding.window == 1024
@@ -55,6 +61,10 @@ int main(int argc, char **argv) {
         "model_type": "gemma4_unified",
         "text_config": {
             "max_position_embeddings": 262144,
+            "hidden_size": 3840,
+            "intermediate_size": 15360,
+            "vocab_size": 262144,
+            "final_logit_softcapping": 30.0,
             "num_hidden_layers": 2,
             "num_attention_heads": 16,
             "num_key_value_heads": 8,
@@ -75,6 +85,20 @@ int main(int argc, char **argv) {
     check_geometry(TextConfig(config));
 
     auto &text = config.at("text_config");
+    auto invalid_decoder = config;
+    invalid_decoder["text_config"]["num_kv_shared_layers"] = 1;
+    require_invalid(invalid_decoder);
+    invalid_decoder = config;
+    invalid_decoder["text_config"]["final_logit_softcapping"] = 0;
+    require_invalid(invalid_decoder);
+    text["use_bidirectional_attention"] = nullptr;
+    text["final_logit_softcapping"] = nullptr;
+    text["tie_word_embeddings"] = false;
+    const TextConfig optional_flags(config);
+    require(!optional_flags.bidirectional_vision && !optional_flags.final_logit_softcapping
+                && !optional_flags.tie_word_embeddings,
+            "incorrect explicit disabled decoder features");
+
     text["attention_k_eq_v"] = false;
     const auto independent = TextConfig(config);
     require(independent.layers.back().kv_heads == 8 && !independent.layers.back().share_key_value_projection,
