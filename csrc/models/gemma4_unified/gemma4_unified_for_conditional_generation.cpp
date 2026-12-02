@@ -163,6 +163,7 @@ public:
         auto &runtime = context.require_runtime();
         cache::validate_cache_runtime(runtime, rank);
         auto next_config = config->unique_copy();
+        cache_config_.reset();
         context.kv_cache_vec.clear();
         std::vector<Tensor> next;
         next.reserve(text_config_.layers.size());

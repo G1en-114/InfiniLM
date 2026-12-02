@@ -167,7 +167,7 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_text_model.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_text_model.cpp|models/gemma4_unified/gemma4_unified_modalities.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
     local gemma4_model_flags = {}
     if MACA_ROOT and os.isfile(path.join(MACA_ROOT, "mxgpu_llvm", "bin", "mxcc")) then
@@ -177,7 +177,8 @@ target("_infinilm")
         add_linkdirs(path.join(MACA_ROOT, "lib"))
         add_links("mcruntime")
     end
-    add_files("csrc/models/gemma4_unified/gemma4_unified_text_model.cpp", gemma4_model_flags)
+    add_files("csrc/models/gemma4_unified/gemma4_unified_text_model.cpp",
+              "csrc/models/gemma4_unified/gemma4_unified_modalities.cpp", gemma4_model_flags)
 
     set_installdir("python")
     on_install(function (target)

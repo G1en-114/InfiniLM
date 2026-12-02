@@ -28,12 +28,6 @@ def pack_gemma4_unified_inputs(processed, config):
     Media preprocessing stays on the host. InfiniLM performs the learned
     projections and attention on the engine device.
     """
-    import torch
-
-    dtype_name = config.get("dtype") or config.get("torch_dtype")
-    if dtype_name not in {"bfloat16", "float16", "float32"}:
-        raise ValueError("Gemma 4 Unified requires a floating-point model dtype")
-    dtype = getattr(torch, dtype_name)
     tokens = processed["input_ids"]
     if tokens.ndim != 2 or tokens.shape[0] != 1 or tokens.shape[1] == 0:
         raise ValueError("Gemma 4 Unified expects one nonempty prompt")
@@ -66,9 +60,7 @@ def pack_gemma4_unified_inputs(processed, config):
         result["visual_token_ranges"] = _ranges(
             ids, config["image_token_id"], [len(image) for image in patches]
         )
-        result["pixel_values"] = [
-            _core.from_torch(image.to(dtype)) for image in patches
-        ]
+        result["pixel_values"] = [_core.from_torch(image) for image in patches]
         result["vision_position_indices"] = indices
     elif "image_token_id" in config and (ids == config["image_token_id"]).any():
         raise ValueError(
@@ -84,7 +76,7 @@ def pack_gemma4_unified_inputs(processed, config):
         result["audio_token_ranges"] = _ranges(
             ids, config["audio_token_id"], [len(audio) for audio in frames]
         )
-        result["audio_values"] = [_core.from_torch(audio.to(dtype)) for audio in frames]
+        result["audio_values"] = [_core.from_torch(audio) for audio in frames]
     elif "audio_token_id" in config and (ids == config["audio_token_id"]).any():
         raise ValueError(
             "Gemma 4 Unified prompt contains placeholders without audio frames"

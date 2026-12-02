@@ -42,6 +42,21 @@ int launch(void *stream, const void *input, void *output, size_t count, float ca
     return static_cast<int>(mcGetLastError());
 }
 
+template <class T>
+__global__ void cast_from_fp32(const float *input, T *output, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = from_float<T>(input[index]);
+    }
+}
+
+template <class T>
+int launch_cast(void *stream, const void *input, void *output, size_t count) {
+    cast_from_fp32<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const float *>(input), static_cast<T *>(output), count);
+    return static_cast<int>(mcGetLastError());
+}
+
 } // namespace
 
 namespace infinilm::models::gemma4_unified {
@@ -56,6 +71,14 @@ int metax_softcap_fp16(void *stream, const void *input, void *output, size_t cou
 
 int metax_softcap_bf16(void *stream, const void *input, void *output, size_t count, float cap) {
     return launch<__maca_bfloat16>(stream, input, output, count, cap);
+}
+
+int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__half>(stream, input, output, count);
+}
+
+int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__maca_bfloat16>(stream, input, output, count);
 }
 
 } // namespace infinilm::models::gemma4_unified

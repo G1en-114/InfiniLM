@@ -11,6 +11,11 @@
 #include <nlohmann/json.hpp>
 
 namespace infinilm::models::gemma4_unified {
+#ifdef INFINILM_GEMMA4_METAX_KERNELS
+int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_t count);
+int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count);
+#endif
+
 namespace {
 
 using runtime::DataType;
@@ -27,6 +32,21 @@ Tensor cast(Runtime &runtime, const Tensor &input, DataType dtype) {
         return input;
     }
     auto output = Tensor::empty(runtime, input->shape(), dtype);
+#ifdef INFINILM_GEMMA4_METAX_KERNELS
+    if (runtime.device().type() == runtime::Device::Type::kMetax && input->dtype() == DataType::kFloat32
+        && (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16)) {
+        if (input->device() != runtime.device() || !input->is_contiguous() || runtime.isGraphRecording()) {
+            throw std::invalid_argument("Gemma 4 Unified MetaX media cast requires eager contiguous device input");
+        }
+        auto launch = dtype == DataType::kBFloat16 ? metax_cast_fp32_to_bf16 : metax_cast_fp32_to_fp16;
+        infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
+        const auto error = launch(runtime.stream(), input->data(), output->data(), input->numel());
+        if (error != 0) {
+            throw std::runtime_error("Gemma 4 Unified MetaX media cast launch failed with code " + std::to_string(error));
+        }
+        return output;
+    }
+#endif
     submit<infini::ops::Cast>(runtime, input, output);
     return output;
 }
