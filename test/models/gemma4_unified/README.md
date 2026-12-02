@@ -4,7 +4,8 @@ Use the local BF16 checkpoint `google/gemma-4-12B-it` at revision
 `43c9d014b231474fa7212dbb48a762566c2b255d`. The SHA-256 of
 `model.safetensors` is
 `5a84cb313260ac447237b890387116dfa8682e49a6b44bc585ae8353abbff18d`.
-The Python validation scripts accept a local checkpoint directory.
+The Python validation scripts accept a local checkpoint directory. Preflight
+validates the remapped names and tensor shapes before loading any weight.
 
 ## MetaX build
 
@@ -69,8 +70,28 @@ INFINI_OPS_TRACE_CALLS_DETAILED=1 mcTracer --odname gemma4-device-trace \
 The benchmark uses a single request, one warmup and three timed runs per
 modality. It reports median end-to-end output tokens/s, with separate prefill
 and decode times in the console output. It uses development fixtures and 32
-new tokens. Official C550 scoring uses a different fixed workload.
+new tokens. The following command checks the contest's 2048-input, 128-output
+text shape with local prompts.
+
+```sh
+python "$TEST/benchmark.py" "$CKPT" text-shape.json \
+  --text-input-tokens 2048 --new-tokens 128
+```
+
+Official scoring requires the organizer's fixed inputs and a C550.
 
 The detailed operator trace shows device ownership for each operand.
 The MACA trace includes the model's device casts and BF16 logit softcap.
 This eager baseline uses single-request static KV caches on one device.
+
+## C500 validation status
+
+The official checkpoint loaded on a MetaX C500 with a 32 GB allocation.
+The fixed local suite used Transformers 5.15.0 in BF16 with eager attention and
+one request per run. The audio fixture matched all 16 generated tokens.
+Nineteen of 20 text prompts matched their complete greedy sequences.
+The remaining text sequence first diverged at generated token 14, where the
+two leading reference logits were both 14.875. The image fixture first diverged
+at generated token 5. The reference selected token 44665 with a logit of
+24.125, and InfiniLM selected token 1131 with a logit of 24.5.
+The text and image suites remain open for exact-match acceptance.

@@ -18,25 +18,42 @@ def remap_weights(weights):
     return remapped
 
 
-def validate_keys(shard_keys, expected_keys, *, tied_embeddings, pipeline_parallel):
-    """Check logical checkpoint names across all shards before publishing weights."""
-    expected_keys = set(expected_keys)
-    checkpoint_keys = set()
-    for keys in shard_keys:
-        names = set(remap_weights(dict.fromkeys(keys)))
-        duplicates = checkpoint_keys & names
+def validate_metadata(
+    shard_shapes, expected_shapes, *, tied_embeddings, pipeline_parallel
+):
+    """Check logical names and shapes across all shards before publishing weights."""
+    checkpoint_shapes = {}
+    for shapes in shard_shapes:
+        remapped = remap_weights(shapes)
+        duplicates = checkpoint_shapes.keys() & remapped.keys()
         if duplicates:
             raise ValueError(
                 f"Duplicate Gemma 4 Unified checkpoint keys: {sorted(duplicates)}"
             )
-        checkpoint_keys.update(names)
+        checkpoint_shapes.update(remapped)
 
-    if tied_embeddings and EMBED_TOKENS in checkpoint_keys and LM_HEAD in expected_keys:
-        checkpoint_keys.add(LM_HEAD)
-    missing = expected_keys - checkpoint_keys
-    unexpected = set() if pipeline_parallel else checkpoint_keys - expected_keys
+    if (
+        tied_embeddings
+        and EMBED_TOKENS in checkpoint_shapes
+        and LM_HEAD in expected_shapes
+    ):
+        checkpoint_shapes.setdefault(LM_HEAD, checkpoint_shapes[EMBED_TOKENS])
+    missing = expected_shapes.keys() - checkpoint_shapes.keys()
+    unexpected = (
+        set()
+        if pipeline_parallel
+        else checkpoint_shapes.keys() - expected_shapes.keys()
+    )
     if missing or unexpected:
         raise ValueError(
             "Gemma 4 Unified checkpoint keys differ from the model "
             f"(missing={sorted(missing)}, unexpected={sorted(unexpected)})"
         )
+
+    for name, expected in expected_shapes.items():
+        actual = tuple(checkpoint_shapes[name])
+        if actual != expected:
+            raise ValueError(
+                f"Gemma 4 Unified checkpoint shape for {name!r}: "
+                f"expected {expected}, got {actual}"
+            )
