@@ -48,6 +48,13 @@ def _chat_tensor_mode(processor, has_multimodal_inputs: bool) -> str:
     return "pt"
 
 
+def _audio_rate_kwargs(mm_inputs: dict) -> dict:
+    """Forward native audio rates only when the request carries audio."""
+    if not mm_inputs.get("audios"):
+        return {}
+    return {"audio_sampling_rates": mm_inputs.get("audio_sampling_rates")}
+
+
 def _resolve_sampling_params(sampling_params, config):
     if sampling_params is None:
         return SamplingParams(
@@ -695,6 +702,7 @@ class LLM:
                     mm_inputs["videos"],
                     mm_inputs["audios"],
                     chat_messages=content,
+                    **_audio_rate_kwargs(mm_inputs),
                     return_tensors=_chat_tensor_mode(
                         self.engine.processor, has_multimodal_inputs
                     ),
@@ -1196,6 +1204,7 @@ class AsyncLLMEngine:
                 mm_inputs["videos"],
                 mm_inputs["audios"],
                 chat_messages=messages,
+                **_audio_rate_kwargs(mm_inputs),
                 chat_template_kwargs=chat_template_kwargs,
                 add_generation_prompt=add_generation_prompt,
                 return_tensors=_chat_tensor_mode(

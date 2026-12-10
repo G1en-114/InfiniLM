@@ -290,14 +290,19 @@ def load_model_state_dict_by_file(
 
     model_type = model.hf_config.get("model_type", "")
     is_ernie = model_type == "ernie4_5_moe_vl"
+    is_gemma4_unified = model_type == "gemma4_unified"
+    if is_gemma4_unified:
+        from . import _gemma4_unified_checkpoint as gemma_checkpoint
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
-    parameter_dtypes = {
-        name: infinicore.Tensor(parameter).dtype
-        for parameters in model.state_dict()
-        for name, parameter in parameters.items()
-    }
+    parameter_dtypes = {}
+    gemma_shapes = {}
+    for parameters in model.state_dict():
+        for name, parameter in parameters.items():
+            parameter_dtypes[name] = infinicore.Tensor(parameter).dtype
+            if is_gemma4_unified:
+                gemma_shapes[name] = tuple(parameter.shape)
     dist_config = getattr(model, "distributed_config", None)
     is_pipeline_parallel = dist_config is not None and dist_config.pp_size > 1
     scale_emb = _get_scale_emb(model_path)
@@ -307,7 +312,9 @@ def load_model_state_dict_by_file(
     is_qwen35 = remapper in (_remap_qwen3_5, _remap_qwen3_5_moe)
     is_baichuan2 = remapper is _remap_baichuan and _is_baichuan2(model.hf_config)
     tie_embedding_key = (
-        "backbone.embeddings.weight"
+        gemma_checkpoint.EMBED_TOKENS
+        if is_gemma4_unified
+        else "backbone.embeddings.weight"
         if remapper is _remap_mamba
         else "model.language_model.embed_tokens.weight"
         if is_qwen35
@@ -389,6 +396,21 @@ def load_model_state_dict_by_file(
         print("No index file found. Scanning all safetensors files...")
         file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
     is_bin = not file_list
+    if is_gemma4_unified:
+        if is_bin:
+            raise ValueError("Gemma 4 Unified requires a safetensors checkpoint")
+
+        def gemma_shard_shapes():
+            for file_path in file_list:
+                with SafeTensorsMmap(file_path) as shard:
+                    yield {name: entry.shape for name, entry in shard.tensors.items()}
+
+        gemma_checkpoint.validate_metadata(
+            gemma_shard_shapes(),
+            {name: gemma_shapes[name] for name in model_keys},
+            tied_embeddings=tie_word_embeddings,
+            pipeline_parallel=is_pipeline_parallel,
+        )
 
     def checkpoint_batches():
         if is_ernie:
@@ -469,7 +491,9 @@ def load_model_state_dict_by_file(
                 params = _load_checkpoint_shard(
                     file_path, None, (), raw=shard_raw, **selection
                 )
-                if remapper is not None:
+                if is_gemma4_unified:
+                    params = gemma_checkpoint.remap_weights(params)
+                elif remapper is not None:
                     if remapper in (
                         _remap_mamba,
                         _remap_gpt2,

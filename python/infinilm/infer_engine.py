@@ -308,6 +308,8 @@ class InferEngine(_infinilm.InferEngine):
         eos_token_id = (
             self.hf_generation_config.get("eos_token_id")
             or self.hf_config.get("eos_token_id")
+            # Multimodal checkpoints (e.g. Gemma 4 Unified) may keep it here.
+            or (self.hf_config.get("text_config") or {}).get("eos_token_id")
             or []
         )
         if isinstance(eos_token_id, int):
@@ -344,6 +346,9 @@ class InferEngine(_infinilm.InferEngine):
         random_values=None,
         sampling_rows=None,
         nsa_owner_snapshot=None,
+        vision_position_indices=None,
+        audio_values=None,
+        audio_token_ranges=None,
     ):
         def unwrap_tensor(tensor):
             return (
@@ -405,6 +410,9 @@ class InferEngine(_infinilm.InferEngine):
             random_values=random_values,
             sampling_rows=sampling_rows,
             nsa_owner_snapshot=nsa_owner_snapshot,
+            vision_position_indices=convert_tensor_list(vision_position_indices),
+            audio_values=convert_tensor_list(audio_values),
+            audio_token_ranges=audio_token_ranges,
         )
 
     def forward(
@@ -433,6 +441,9 @@ class InferEngine(_infinilm.InferEngine):
         random_values=None,
         sampling_rows=None,
         nsa_owner_snapshot=None,
+        vision_position_indices=None,
+        audio_values=None,
+        audio_token_ranges=None,
     ):
         try:
             # TODO: Remove `_underlying` and simplify the corresponding code.
@@ -508,6 +519,9 @@ class InferEngine(_infinilm.InferEngine):
                         random_values=random_values,
                         sampling_rows=sampling_rows,
                         nsa_owner_snapshot=nsa_owner_snapshot,
+                        vision_position_indices=vision_position_indices,
+                        audio_values=audio_values,
+                        audio_token_ranges=audio_token_ranges,
                     )
                 )
                 .output_ids
@@ -538,6 +552,9 @@ class InferEngine(_infinilm.InferEngine):
         top_k=None,
         top_p=None,
         nsa_owner_snapshot=None,
+        vision_position_indices=None,
+        audio_values=None,
+        audio_token_ranges=None,
     ):
         try:
             output = super().forward(
@@ -561,6 +578,9 @@ class InferEngine(_infinilm.InferEngine):
                     top_k=top_k,
                     top_p=top_p,
                     nsa_owner_snapshot=nsa_owner_snapshot,
+                    vision_position_indices=vision_position_indices,
+                    audio_values=audio_values,
+                    audio_token_ranges=audio_token_ranges,
                 )
             )
             return {
@@ -586,6 +606,10 @@ class InferEngine(_infinilm.InferEngine):
         prompt_position_ids=None,
         position_id_delta=0,
         _measure_and_log_time=False,
+        visual_token_ranges=None,
+        vision_position_indices=None,
+        audio_values=None,
+        audio_token_ranges=None,
     ):
         eos_token_id = self.eos_token_id
 
@@ -795,6 +819,10 @@ class InferEngine(_infinilm.InferEngine):
                 tgt_sizes=tgt_sizes if iter == 0 else None,
                 image_grid_thw=image_grid_thw if iter == 0 else None,
                 image_req_ids=image_req_ids if iter == 0 else None,
+                visual_token_ranges=visual_token_ranges if iter == 0 else None,
+                vision_position_indices=vision_position_indices if iter == 0 else None,
+                audio_values=audio_values if iter == 0 else None,
+                audio_token_ranges=audio_token_ranges if iter == 0 else None,
                 temperature=generation_config.temperature,
                 top_k=generation_config.top_k,
                 top_p=generation_config.top_p,
