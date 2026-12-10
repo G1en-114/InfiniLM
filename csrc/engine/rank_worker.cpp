@@ -747,6 +747,8 @@ void RankWorker::thread_loop() {
                             if (nsa_pool_epoch_) {
                                 if (runtime_->isGraphRecording() || rank_info_.pp_size != 1
                                     || local_args.sample_all_positions || local_args.target_hidden_states
+                                    || local_args.vision_position_indices || local_args.audio_values
+                                    || local_args.audio_token_ranges
                                     || local_args.mamba_init_state_indices || local_args.mamba_final_state_indices
                                     || !local_args.nsa_owner_snapshot || local_args.nsa_owner_snapshot->pool_epoch != nsa_pool_epoch_) {
                                     throw std::invalid_argument("NSA RUN requires current ordinary text owner DTO and eager worker");

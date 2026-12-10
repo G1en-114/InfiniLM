@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,10 +14,16 @@ size_t static_graph_configured_page_size(
     const infinilm::cache::StaticKVCacheConfig &cache_config,
     const infinilm::config::ModelConfig &model_config) {
     const size_t configured_page_size = cache_config.max_cache_len();
-    return configured_page_size == 0
-                || configured_page_size == std::numeric_limits<size_t>::max()
-             ? model_config.get<size_t>("max_position_embeddings")
-             : configured_page_size;
+    if (configured_page_size != 0 && configured_page_size != std::numeric_limits<size_t>::max()) {
+        return configured_page_size;
+    }
+    const auto &config = model_config.get_config_json();
+    if (config.contains("text_config")
+        && (config.value("model_type", "") == "gemma4_unified"
+            || !config.contains("max_position_embeddings") || config.at("max_position_embeddings").is_null())) {
+        return config.at("text_config").at("max_position_embeddings").get<size_t>();
+    }
+    return model_config.get<size_t>("max_position_embeddings");
 }
 
 size_t require_static_graph_local_cache(
@@ -24,7 +31,7 @@ size_t require_static_graph_local_cache(
     size_t cache_capacity,
     const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType expected_dtype,
-    size_t expected_head_dim,
+    std::optional<size_t> expected_head_dim,
     size_t expected_page_size) {
     // Model/config eligibility is uniform across ranks. Once eligible, a
     // malformed local cache or recurrent state must fail the worker so its
@@ -40,7 +47,8 @@ size_t require_static_graph_local_cache(
         if (kv_cache->size(1) != cache_capacity
             || kv_cache->size(3) != expected_page_size
             || kv_cache->dtype() != expected_dtype
-            || kv_cache->size(4) != expected_head_dim) {
+            || kv_cache->size(4) == 0
+            || (expected_head_dim && kv_cache->size(4) != *expected_head_dim)) {
             throw std::invalid_argument("static graph requires matching local KV layouts");
         }
     }
@@ -69,12 +77,13 @@ void StaticBatchingCompiler::compile() {
         skip_unavailable_prepare("static graph prepare cannot restore this model's state");
         return;
     }
+    const auto model_type = model_config->get_or<std::string>("model_type", "");
+    const auto head_dim = model_type == "gemma4_unified" ? std::nullopt : std::optional{model_config->get_head_dim()};
     const size_t cache_page_size = require_static_graph_local_cache(
         runtime_, cache_capacity, forward_context_, model_config->get_kv_cache_dtype(),
-        model_config->get_head_dim(),
+        head_dim,
         static_graph_configured_page_size(*static_config, *model_config));
-    const bool uses_target_hidden_states = model_config
-                                        && model_config->get_or<std::string>("model_type", "") == "minicpm_eagle";
+    const bool uses_target_hidden_states = model_type == "minicpm_eagle";
     decltype(compiled_map_) candidate;
     std::vector<size_t> batches{1};
     if (cache_capacity != 1) {
@@ -156,6 +165,11 @@ void StaticBatchingCompiler::compile() {
 
 StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
     const InfinilmModel::Input &input) {
+    if (input.pixel_values || input.audio_values || input.visual_token_ranges
+        || input.audio_token_ranges || input.vision_position_indices || input.image_bound
+        || input.tgt_sizes || input.image_grid_thw || input.image_req_ids) {
+        return {nullptr, nullptr};
+    }
     if (model_->get_cache_config() != nullptr && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
         if (!input.input_ids || input.input_ids.value()->ndim() != 2) {
             throw std::invalid_argument("static decode graph requires input_ids[batch,1]");

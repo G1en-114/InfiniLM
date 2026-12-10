@@ -198,6 +198,9 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<std::vector<size_t>> visual_token_ranges,
                          std::optional<infinilm::runtime::Tensor> target_hidden_states,
                          bool sample_all_positions,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> vision_position_indices,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> audio_values,
+                         std::optional<std::vector<size_t>> audio_token_ranges,
                          py::kwargs kwargs) {
                 InferEngine::Input input{
                     std::move(input_ids),
@@ -219,6 +222,9 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(target_hidden_states),
                     sample_all_positions,
                 };
+                input.vision_position_indices = std::move(vision_position_indices);
+                input.audio_values = std::move(audio_values);
+                input.audio_token_ranges = std::move(audio_token_ranges);
 
                 // Explicit defaults
                 input.temperature = 1.0f;
@@ -284,7 +290,10 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("image_req_ids") = std::nullopt,
             py::arg("visual_token_ranges") = std::nullopt,
             py::arg("target_hidden_states") = std::nullopt,
-            py::arg("sample_all_positions") = false)
+            py::arg("sample_all_positions") = false,
+            py::arg("vision_position_indices") = std::nullopt,
+            py::arg("audio_values") = std::nullopt,
+            py::arg("audio_token_ranges") = std::nullopt)
         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
         .def_readwrite("position_ids", &InferEngine::Input::position_ids)
         .def_readwrite("past_sequence_lengths", &InferEngine::Input::past_sequence_lengths)
@@ -303,6 +312,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
+        .def_readwrite("vision_position_indices", &InferEngine::Input::vision_position_indices)
+        .def_readwrite("audio_values", &InferEngine::Input::audio_values)
+        .def_readwrite("audio_token_ranges", &InferEngine::Input::audio_token_ranges)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)

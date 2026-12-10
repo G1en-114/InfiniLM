@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,31 @@ namespace infinilm::execution {
 enum class RecordingPolicy { AllowHostReplay,
                              DeviceOnly,
                              HostOnly };
+
+// An audited model path can qualify specific device providers whose SDK
+// implementations predate the operator capture_safe flag.
+class ScopedCaptureQualification {
+public:
+    using Predicate = bool (*)(const std::type_info &, const infini::ops::Config &);
+
+    ScopedCaptureQualification(infinilm::runtime::Runtime &runtime, Predicate predicate)
+        : runtime_(runtime), predicate_(predicate), previous_(current_) {
+        current_ = this;
+    }
+    ~ScopedCaptureQualification() { current_ = previous_; }
+    ScopedCaptureQualification(const ScopedCaptureQualification &) = delete;
+    ScopedCaptureQualification &operator=(const ScopedCaptureQualification &) = delete;
+
+    static bool accepts(infinilm::runtime::Runtime &runtime, const std::type_info &op, const infini::ops::Config &config) {
+        return current_ && &current_->runtime_ == &runtime && current_->predicate_(op, config);
+    }
+
+private:
+    infinilm::runtime::Runtime &runtime_;
+    Predicate predicate_;
+    const ScopedCaptureQualification *previous_;
+    inline static thread_local const ScopedCaptureQualification *current_ = nullptr;
+};
 
 namespace detail {
 
@@ -160,12 +186,22 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
         return;
     }
 
+    const bool qualified = policy != RecordingPolicy::HostOnly
+                        && ScopedCaptureQualification::accepts(runtime, typeid(OpsKey), config);
+    auto explicit_config = qualified && config.needs_implementation_resolution() ? config.Clone() : nullptr;
+    if (explicit_config) {
+        // A tuned provider discovered at Make time might have different capture behavior.
+        explicit_config->set_implementation_index(config.implementation_index());
+    }
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
-        std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
+        std::apply([&](const auto &...values) {
+            return OpsKey::Make(explicit_config ? *explicit_config : config, values...);
+        },
+                   views)};
     const auto bytes = instance->workspace_size_in_bytes();
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
-    const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
+    const bool capture_safe = policy != RecordingPolicy::HostOnly && (instance->capture_safe() || qualified);
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
          workspace = std::move(workspace), owner = runtime.shared_from_this()]() mutable {
