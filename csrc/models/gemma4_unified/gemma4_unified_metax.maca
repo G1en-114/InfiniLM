@@ -1,0 +1,1860 @@
+#include "gemma4_unified_metax.hpp"
+
+#include <common/maca_bfloat16.h>
+#include <common/maca_fp16.h>
+#include <mcblas/mcblasLt.h>
+#include <mcr/mc_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+
+namespace {
+
+using infinilm::models::gemma4_unified::metax_decode_shared_score_capacity;
+using infinilm::models::gemma4_unified::metax_decode_splits;
+using infinilm::models::gemma4_unified::metax_short_context_limit;
+using infinilm::models::gemma4_unified::MetaxFloat;
+using infinilm::models::gemma4_unified::MetaxVisionRanges;
+
+constexpr unsigned int threads = 256;
+constexpr unsigned int lanes = 32;
+constexpr uint64_t warp_mask = ~uint64_t{0};
+constexpr unsigned int subgroups = threads / lanes;
+constexpr unsigned int max_dims_per_lane = 16; // Supports head_dim <= 512 (32 * 16).
+
+struct alignas(8) Bf16x4 {
+    __maca_bfloat16 v[4];
+};
+
+struct alignas(16) Bf16x8 {
+    __maca_bfloat16 v[8];
+};
+
+__device__ __forceinline__ Bf16x4 load_bf16x4(const Bf16x4 *address) {
+    return __builtin_bit_cast(Bf16x4, *reinterpret_cast<const uint2 *>(address));
+}
+
+__device__ __forceinline__ void store_bf16x4(Bf16x4 *address, Bf16x4 value) {
+    *reinterpret_cast<uint2 *>(address) = __builtin_bit_cast(uint2, value);
+}
+
+__device__ __forceinline__ Bf16x8 load_bf16x8(const __maca_bfloat16 *address) {
+    return __builtin_bit_cast(Bf16x8, *reinterpret_cast<const uint4 *>(address));
+}
+
+struct PatchLinearPlan {
+    mcblasLtMatmulDesc_t operation{};
+    mcblasLtMatmulPreference_t preference{};
+    mcblasLtMatrixLayout_t weight{}, input{}, output{};
+
+    ~PatchLinearPlan() {
+        if (output) {
+            mcblasLtMatrixLayoutDestroy(output);
+        }
+        if (input) {
+            mcblasLtMatrixLayoutDestroy(input);
+        }
+        if (weight) {
+            mcblasLtMatrixLayoutDestroy(weight);
+        }
+        if (preference) {
+            mcblasLtMatmulPreferenceDestroy(preference);
+        }
+        if (operation) {
+            mcblasLtMatmulDescDestroy(operation);
+        }
+    }
+};
+
+void check_blaslt(mcblasStatus_t status, const char *operation) {
+    if (status != MCBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("Gemma 4 Unified MetaX patch linear failed while ")
+                                 + operation + " (status " + std::to_string(status) + ")");
+    }
+}
+
+struct PatchLinearHandle {
+    const int device;
+    mcblasLtHandle_t handle{};
+    std::mutex mutex;
+
+    ~PatchLinearHandle() {
+        int previous;
+        if (handle && mcGetDevice(&previous) == mcSuccess && mcSetDevice(device) == mcSuccess) {
+            mcblasLtDestroy(handle);
+            mcSetDevice(previous);
+        }
+    }
+};
+
+PatchLinearHandle &patch_linear_handle() {
+    static std::mutex mutex;
+    static std::unordered_map<int, std::unique_ptr<PatchLinearHandle>> handles;
+    int device;
+    const auto status = mcGetDevice(&device);
+    if (status != mcSuccess) {
+        throw std::runtime_error("Gemma 4 Unified MetaX patch linear could not read the current device");
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &entry = handles[device];
+    if (!entry) {
+        auto candidate = std::unique_ptr<PatchLinearHandle>(new PatchLinearHandle{device});
+        check_blaslt(mcblasLtCreate(&candidate->handle), "creating the handle");
+        entry = std::move(candidate);
+    }
+    return *entry;
+}
+
+__device__ __forceinline__ float to_float(float value) { return value; }
+__device__ __forceinline__ float to_float(__half value) { return __half2float(value); }
+__device__ __forceinline__ float to_float(__maca_bfloat16 value) { return __bfloat162float(value); }
+
+template <class T>
+__device__ __forceinline__ T from_float(float value);
+
+template <>
+__device__ __forceinline__ float from_float<float>(float value) { return value; }
+
+template <>
+__device__ __forceinline__ __half from_float<__half>(float value) { return __float2half_rn(value); }
+
+template <>
+__device__ __forceinline__ __maca_bfloat16 from_float<__maca_bfloat16>(float value) {
+    return __float2bfloat16(value);
+}
+
+size_t power_of_two(size_t value) {
+    size_t out = 1;
+    while (out <= value / 2) {
+        out *= 2;
+    }
+    return out;
+}
+
+__device__ __forceinline__ void rotate_pair_bf16(const __maca_bfloat16 *src, __maca_bfloat16 *dst,
+                                                 size_t low, size_t high, float cos, float sin) {
+    const float x = to_float(src[low]);
+    const float y = to_float(src[high]);
+    const float xc = to_float(from_float<__maca_bfloat16>(x * cos));
+    const float ys = to_float(from_float<__maca_bfloat16>(y * sin));
+    const float yc = to_float(from_float<__maca_bfloat16>(y * cos));
+    const float xs = to_float(from_float<__maca_bfloat16>(x * sin));
+    dst[low] = from_float<__maca_bfloat16>(xc - ys);
+    dst[high] = from_float<__maca_bfloat16>(yc + xs);
+}
+
+__global__ void rotate_bf16(__maca_bfloat16 *data, const int64_t *positions,
+                            const __maca_bfloat16 *cosines, const __maca_bfloat16 *sines,
+                            size_t count, size_t heads, size_t pairs, size_t table_stride) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) {
+        return;
+    }
+    const size_t pair = index % pairs;
+    const size_t row = index / (heads * pairs);
+    const size_t table_index = static_cast<size_t>(positions[row]) * table_stride + pair;
+    const size_t low = 2 * (index - pair) + pair;
+    rotate_pair_bf16(data, data, low, low + pairs,
+                     to_float(cosines[table_index]), to_float(sines[table_index]));
+}
+
+__device__ __forceinline__ float rms_input(const __maca_bfloat16 *src, __maca_bfloat16 *residual,
+                                           size_t pos) {
+    if (!residual) {
+        return to_float(src[pos]);
+    }
+    const auto sum = from_float<__maca_bfloat16>(__fadd_rn(to_float(src[pos]), to_float(residual[pos])));
+    residual[pos] = sum;
+    return to_float(sum);
+}
+
+__device__ __forceinline__ float rms_finish(float thread_val, float inverse_width, float eps,
+                                            unsigned int stride, float *partial, float &norm) {
+    const unsigned int lane = threadIdx.x;
+    const unsigned int wave = warpSize;
+    if (stride > wave) {
+        partial[lane] = thread_val;
+        __syncthreads();
+        for (unsigned int offset = stride >> 1; offset >= wave; offset >>= 1) {
+            if (lane < offset) {
+                partial[lane] = __fadd_rn(partial[lane], partial[lane + offset]);
+            }
+            __syncthreads();
+        }
+        thread_val = partial[lane];
+    }
+    const unsigned int dim_x = stride < wave ? stride : wave;
+    if (lane < dim_x) {
+        const uint64_t mask = warp_mask >> (64 - dim_x);
+        // Ascending offsets match the adjacent-pair tree of the original reduction.
+        for (unsigned int offset = 1; offset < dim_x; offset <<= 1) {
+            thread_val = __fadd_rn(thread_val, __shfl_down_sync(mask, thread_val, offset, dim_x));
+        }
+        if (lane == 0) {
+            norm = rsqrtf(__fadd_rn(__fmul_rn(thread_val, inverse_width), eps));
+        }
+    }
+    __syncthreads();
+    return norm;
+}
+
+__device__ __forceinline__ bool aligned_bf16x4(const void *ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignof(Bf16x4) == 0;
+}
+
+__device__ __forceinline__ float rms_reduce(const __maca_bfloat16 *src, __maca_bfloat16 *residual,
+                                            size_t width, float inverse_width, float eps,
+                                            unsigned int stride, float *partial, float &norm) {
+    const unsigned int lane = threadIdx.x;
+    float thread_val = 0.0f;
+    const size_t n_vec = width / 4;
+    const bool vectorized = aligned_bf16x4(src) && aligned_bf16x4(residual) && width % 4 == 0;
+    if (vectorized) {
+        const auto *src4 = reinterpret_cast<const Bf16x4 *>(src);
+        auto *res4 = reinterpret_cast<Bf16x4 *>(residual);
+        for (size_t i = lane; lane < stride && i < n_vec; i += stride) {
+            auto inputs = load_bf16x4(src4 + i);
+            if (residual) {
+                const auto prior = load_bf16x4(res4 + i);
+#pragma unroll
+                for (unsigned int j = 0; j < 4; ++j) {
+                    inputs.v[j] = from_float<__maca_bfloat16>(__fadd_rn(to_float(inputs.v[j]), to_float(prior.v[j])));
+                }
+                store_bf16x4(res4 + i, inputs);
+            }
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                const float x = to_float(inputs.v[j]);
+                thread_val = __fadd_rn(thread_val, __fmul_rn(x, x));
+            }
+        }
+    } else {
+        for (size_t i = lane; lane < stride && i < n_vec; i += stride) {
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                const float x = rms_input(src, residual, i * 4 + j);
+                thread_val = __fadd_rn(thread_val, __fmul_rn(x, x));
+            }
+        }
+        if (lane == 0) {
+            for (size_t i = n_vec * 4; i < width; ++i) {
+                const float x = rms_input(src, residual, i);
+                thread_val = __fadd_rn(thread_val, __fmul_rn(x, x));
+            }
+        }
+    }
+    return rms_finish(thread_val, inverse_width, eps, stride, partial, norm);
+}
+
+__device__ __forceinline__ __maca_bfloat16 rms_normalize(const __maca_bfloat16 *src,
+                                                         const __maca_bfloat16 *weights,
+                                                         size_t pos, float norm) {
+    float normalized = __fmul_rn(to_float(src[pos]), norm);
+    if (weights) {
+        normalized = __fmul_rn(normalized, to_float(weights[pos]));
+    }
+    return from_float<__maca_bfloat16>(normalized);
+}
+
+__device__ __forceinline__ Bf16x4 rms_normalize_vec(Bf16x4 src, const Bf16x4 *weights, size_t pos, float norm) {
+    Bf16x4 w;
+    if (weights) {
+        w = load_bf16x4(weights + pos);
+    }
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        float normalized = __fmul_rn(to_float(src.v[j]), norm);
+        if (weights) {
+            normalized = __fmul_rn(normalized, to_float(w.v[j]));
+        }
+        src.v[j] = from_float<__maca_bfloat16>(normalized);
+    }
+    return src;
+}
+
+__device__ __forceinline__ void rms_write(const __maca_bfloat16 *src, const __maca_bfloat16 *weights,
+                                          __maca_bfloat16 *dst, size_t width, float norm) {
+    if (width % 4 == 0 && aligned_bf16x4(src) && aligned_bf16x4(weights) && aligned_bf16x4(dst)) {
+        const auto *src4 = reinterpret_cast<const Bf16x4 *>(src);
+        const auto *w4 = reinterpret_cast<const Bf16x4 *>(weights);
+        auto *dst4 = reinterpret_cast<Bf16x4 *>(dst);
+        for (size_t i = threadIdx.x; i < width / 4; i += blockDim.x) {
+            store_bf16x4(dst4 + i, rms_normalize_vec(load_bf16x4(src4 + i), w4, i, norm));
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < width; i += blockDim.x) {
+            dst[i] = rms_normalize(src, weights, i, norm);
+        }
+    }
+}
+
+__global__ void rms_weighted(const __maca_bfloat16 *input, size_t heads, size_t token_stride,
+                             size_t head_stride, const __maca_bfloat16 *weights,
+                             __maca_bfloat16 *output, size_t width, float inverse_width, float eps) {
+    __shared__ float partial[512];
+    __shared__ float norm;
+    const size_t row = blockIdx.x;
+    const auto *src = input + (row / heads) * token_stride + (row % heads) * head_stride;
+    auto *dst = output + row * width;
+    const float scale = rms_reduce(src, nullptr, width, inverse_width, eps, blockDim.x, partial, norm);
+    rms_write(src, weights, dst, width, scale);
+}
+
+__global__ void fused_add_rms_weighted(__maca_bfloat16 *input, __maca_bfloat16 *residual,
+                                       const __maca_bfloat16 *weights, size_t width,
+                                       float inverse_width, float eps) {
+    __shared__ float partial[512];
+    __shared__ float norm;
+    const size_t start = static_cast<size_t>(blockIdx.x) * width;
+    auto *x = input + start;
+    auto *r = residual + start;
+    const float scale = rms_reduce(x, r, width, inverse_width, eps, blockDim.x, partial, norm);
+    rms_write(r, weights, x, width, scale);
+}
+
+template <bool ScaleResidual>
+__global__ void fused_post_norm_residual_next_norm(
+    const __maca_bfloat16 *input, __maca_bfloat16 *residual, const Bf16x4 *post_weight,
+    const Bf16x4 *next_weight, const __maca_bfloat16 *scale, Bf16x4 *output,
+    size_t width, float inverse_width, float epsilon, float next_epsilon) {
+    extern __shared__ Bf16x4 residual_row[];
+    __shared__ float partial[512];
+    __shared__ float post_norm, next_norm;
+    const size_t vectors = width / 4;
+    const size_t base = blockIdx.x * vectors;
+    const auto *src = reinterpret_cast<const Bf16x4 *>(input) + base;
+    auto *res = reinterpret_cast<Bf16x4 *>(residual) + base;
+    const float norm = rms_reduce(input + base * 4, nullptr, width, inverse_width, epsilon,
+                                  blockDim.x, partial, post_norm);
+    float sum = 0.0f;
+    const float factor = ScaleResidual ? to_float(*scale) : 1.0f;
+    for (size_t i = threadIdx.x; i < vectors; i += blockDim.x) {
+        const auto post = rms_normalize_vec(load_bf16x4(src + i), post_weight, i, norm);
+        auto updated = load_bf16x4(res + i);
+#pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            auto value = from_float<__maca_bfloat16>(__fadd_rn(to_float(updated.v[j]), to_float(post.v[j])));
+            if constexpr (ScaleResidual) {
+                value = from_float<__maca_bfloat16>(__fmul_rn(to_float(value), factor));
+            }
+            updated.v[j] = value;
+            const float x = to_float(value);
+            sum = __fadd_rn(sum, __fmul_rn(x, x));
+        }
+        residual_row[i] = updated;
+        store_bf16x4(res + i, updated);
+    }
+    const float next = rms_finish(sum, inverse_width, next_epsilon, blockDim.x, partial, next_norm);
+    for (size_t i = threadIdx.x; i < vectors; i += blockDim.x) {
+        store_bf16x4(output + base + i, rms_normalize_vec(residual_row[i], next_weight, i, next));
+    }
+}
+
+// Specialize the launch geometry so the unrolled cache stays in registers.
+template <bool ScaleResidual, unsigned int BlockSize>
+__global__ void fused_post_norm_3840(
+    const Bf16x4 *input, Bf16x4 *residual, const Bf16x4 *post_weight,
+    const Bf16x4 *next_weight, const __maca_bfloat16 *scale, Bf16x4 *output,
+    float epsilon, float next_epsilon) {
+    constexpr unsigned int vectors = 960;
+    constexpr unsigned int cache_size = (vectors + BlockSize - 1) / BlockSize;
+    __shared__ float partial[512];
+    __shared__ float post_norm, next_norm;
+    const unsigned int tid = threadIdx.x;
+    const size_t base = static_cast<size_t>(blockIdx.x) * vectors;
+    Bf16x4 cached[cache_size];
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned int n = 0; n < cache_size; ++n) {
+        const unsigned int i = tid + n * BlockSize;
+        if (i >= vectors) {
+            continue;
+        }
+        const auto value = load_bf16x4(input + base + i);
+        cached[n] = value;
+#pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            const float x = to_float(value.v[j]);
+            sum = __fadd_rn(sum, __fmul_rn(x, x));
+        }
+    }
+    const float norm = rms_finish(sum, 1.0f / 3840.0f, epsilon, BlockSize, partial, post_norm);
+    sum = 0.0f;
+    const float factor = ScaleResidual ? to_float(*scale) : 1.0f;
+#pragma unroll
+    for (unsigned int n = 0; n < cache_size; ++n) {
+        const unsigned int i = tid + n * BlockSize;
+        if (i >= vectors) {
+            continue;
+        }
+        const auto post = rms_normalize_vec(cached[n], post_weight, i, norm);
+        auto updated = load_bf16x4(residual + base + i);
+#pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            auto value = from_float<__maca_bfloat16>(__fadd_rn(to_float(updated.v[j]), to_float(post.v[j])));
+            if constexpr (ScaleResidual) {
+                value = from_float<__maca_bfloat16>(__fmul_rn(to_float(value), factor));
+            }
+            updated.v[j] = value;
+            const float x = to_float(value);
+            sum = __fadd_rn(sum, __fmul_rn(x, x));
+        }
+        cached[n] = updated;
+        store_bf16x4(residual + base + i, updated);
+    }
+    const float next = rms_finish(sum, 1.0f / 3840.0f, next_epsilon, BlockSize, partial, next_norm);
+#pragma unroll
+    for (unsigned int n = 0; n < cache_size; ++n) {
+        const unsigned int i = tid + n * BlockSize;
+        if (i >= vectors) {
+            continue;
+        }
+        store_bf16x4(output + base + i, rms_normalize_vec(cached[n], next_weight, i, next));
+    }
+}
+
+__global__ void decode_qkv_norm_rope_write_kv_bf16(
+    const __maca_bfloat16 *packed, const __maca_bfloat16 *q_weight, const __maca_bfloat16 *k_weight,
+    const __maca_bfloat16 *cosines, const __maca_bfloat16 *sines, const int64_t *positions,
+    const int32_t *past, __maca_bfloat16 *q_out, __maca_bfloat16 *key_cache,
+    __maca_bfloat16 *value_cache, size_t query_heads, size_t kv_heads, size_t max_seq,
+    size_t dim, size_t table_stride, bool share_kv, float inverse_width, float eps,
+    unsigned int query_lanes, unsigned int kv_lanes) {
+    extern __shared__ float partial[];
+    __shared__ float norm;
+    __shared__ __maca_bfloat16 normed[512];
+    const size_t head = blockIdx.x;
+    const bool is_query = head < query_heads;
+    const bool is_value = head >= query_heads + kv_heads;
+    const size_t src_head = is_value && share_kv ? head - kv_heads : head;
+    const auto *src = packed + src_head * dim;
+    auto *dst = q_out + (is_query ? head * dim : 0);
+    if (!is_query) {
+        const int32_t past_pos = *past;
+        if (past_pos < 0 || static_cast<size_t>(past_pos) >= max_seq) {
+            return;
+        }
+        const size_t cache_head = head - query_heads - (is_value ? kv_heads : 0);
+        dst = (is_value ? value_cache : key_cache) + (cache_head * max_seq + past_pos) * dim;
+    }
+
+    const auto reduction_lanes = is_query ? query_lanes : kv_lanes;
+    const float scale = rms_reduce(src, nullptr, dim, inverse_width, eps, reduction_lanes, partial, norm);
+    if (is_value) {
+        for (size_t pos = threadIdx.x; pos < dim; pos += blockDim.x) {
+            dst[pos] = rms_normalize(src, nullptr, pos, scale);
+        }
+        return;
+    }
+
+    const auto *weights = is_query ? q_weight : k_weight;
+    for (size_t pos = threadIdx.x; pos < dim; pos += blockDim.x) {
+        normed[pos] = rms_normalize(src, weights, pos, scale);
+    }
+    __syncthreads();
+    const size_t pairs = dim / 2;
+    const size_t table_row = static_cast<size_t>(positions[0]) * table_stride;
+    for (size_t pair = threadIdx.x; pair < pairs; pair += blockDim.x) {
+        const size_t table_index = table_row + pair;
+        rotate_pair_bf16(normed, dst, pair, pair + pairs,
+                         to_float(cosines[table_index]), to_float(sines[table_index]));
+    }
+}
+
+template <bool ToHeadMajor>
+__global__ void transpose_heads_bf16(const uint4 *input, uint4 *output, size_t rows, size_t heads,
+                                     size_t vectors, size_t head_major_rows) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < rows * heads * vectors) {
+        const size_t d = i % vectors;
+        const size_t row = i / (heads * vectors);
+        const size_t head = i / vectors % heads;
+        const size_t hcd = (head * head_major_rows + row) * vectors + d;
+        if constexpr (ToHeadMajor) {
+            output[hcd] = input[i];
+        } else {
+            output[i] = input[hcd];
+        }
+    }
+}
+
+template <class T>
+__global__ void softcap(const T *input, T *output, size_t count, float cap) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const T scaled = from_float<T>(to_float(input[index]) / cap);
+        const T squashed = from_float<T>(tanhf(to_float(scaled)));
+        output[index] = from_float<T>(to_float(squashed) * cap);
+    }
+}
+
+template <class T>
+int launch(void *stream, const void *input, void *output, size_t count, float cap) {
+    softcap<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const T *>(input), static_cast<T *>(output), count, cap);
+    return static_cast<int>(mcGetLastError());
+}
+
+template <class Input, class Output>
+__global__ void cast_elements(const Input *input, Output *output, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = from_float<Output>(to_float(input[index]));
+    }
+}
+
+template <class Input, class Output>
+int launch_cast(void *stream, const void *input, void *output, size_t count) {
+    cast_elements<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const Input *>(input), static_cast<Output *>(output), count);
+    return static_cast<int>(mcGetLastError());
+}
+
+template <class T>
+__device__ __forceinline__ T geglu_element(T gate, T up) {
+    const float x = to_float(gate);
+    const float x_cube = (x * x) * x;
+    const float inner = 0.7978845608028654f * (x + 0.044715f * x_cube);
+    const T activation = from_float<T>(0.5f * x * (1.0f + tanhf(inner)));
+    return from_float<T>(to_float(activation) * to_float(up));
+}
+
+template <class T>
+__global__ void geglu_tanh(const T *input, T *output, size_t count, size_t width) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const size_t gate = (index / width) * 2 * width + index % width;
+        output[index] = geglu_element(input[gate], input[gate + width]);
+    }
+}
+
+__global__ void geglu_tanh_bf16x4(const Bf16x4 *input, Bf16x4 *output, size_t count, size_t width) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const size_t gate = index + index / width * width;
+        auto g = load_bf16x4(input + gate);
+        const auto u = load_bf16x4(input + gate + width);
+#pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            g.v[j] = geglu_element(g.v[j], u.v[j]);
+        }
+        store_bf16x4(output + index, g);
+    }
+}
+
+template <class T>
+__global__ void add_scale(const T *a, const T *b, const T *scale, T *output, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const T sum = from_float<T>(to_float(a[index]) + to_float(b[index]));
+        output[index] = from_float<T>(to_float(sum) * to_float(scale[0]));
+    }
+}
+
+__device__ __forceinline__ uint64_t subgroup_mask() {
+    return (warpSize == 64 && (threadIdx.x & 32u))
+             ? (uint64_t{0xffffffffu} << 32)
+             : uint64_t{0xffffffffu};
+}
+
+template <bool Max>
+__device__ __forceinline__ float subgroup_reduce(float x) {
+    const uint64_t mask = subgroup_mask();
+    for (unsigned int step = lanes / 2; step > 0; step /= 2) {
+        const auto next = __shfl_down_sync(mask, x, step, lanes);
+        x = Max ? fmaxf(x, next) : x + next;
+    }
+    return x;
+}
+
+template <bool Max>
+__device__ __forceinline__ float block_reduce(float x, float *scratch) {
+    const unsigned int tid = threadIdx.x;
+    x = subgroup_reduce<Max>(x);
+    if (tid % lanes == 0) {
+        scratch[tid / lanes] = x;
+    }
+    __syncthreads();
+    x = tid < subgroups ? scratch[tid] : (Max ? -INFINITY : 0.0f);
+    x = subgroup_reduce<Max>(x);
+    if (tid == 0) {
+        scratch[subgroups] = x;
+    }
+    __syncthreads();
+    return scratch[subgroups];
+}
+
+__device__ __forceinline__ bool visible_key(uint32_t q, uint32_t k, uint32_t window,
+                                            uint32_t vision_begin, uint32_t vision_end) {
+    if (vision_end > vision_begin && k >= vision_begin && k < vision_end) {
+        return true;
+    }
+    return k <= q && (!window || q - k < window);
+}
+
+// The image span and the causal window overlap at q, so their union is a single interval.
+__device__ __forceinline__ void visible_interval(uint32_t q, uint32_t first_key, uint32_t columns,
+                                                 uint32_t window, const MetaxVisionRanges &ranges,
+                                                 uint32_t &begin, uint32_t &end) {
+    begin = window && q >= window ? q - window + 1 : 0;
+    end = q + 1;
+    for (uint32_t i = 0; i < ranges.count; ++i) {
+        const auto range = ranges.ranges[i];
+        if (q >= range.begin && q < range.end) {
+            begin = min(begin, range.begin);
+            end = max(end, range.end);
+            break;
+        }
+    }
+    begin = min(columns, begin > first_key ? begin - first_key : 0u);
+    end = min(columns, end > first_key ? end - first_key : 0u);
+}
+
+constexpr uint32_t cached_softmax_columns = 2048;
+
+template <bool Vectorized>
+__global__ void masked_softmax_cached_bf16(__maca_bfloat16 *scores, uint32_t rows, uint32_t columns,
+                                           uint32_t first_query, uint32_t first_key, uint32_t window,
+                                           MetaxVisionRanges ranges) {
+    constexpr uint32_t width = Vectorized ? 4 : 1;
+    constexpr uint32_t entries = cached_softmax_columns / threads / width;
+    __shared__ float scratch[subgroups + 1];
+    uint32_t begin, end;
+    visible_interval(first_query + blockIdx.x % rows, first_key, columns, window, ranges, begin, end);
+    auto *row = scores + static_cast<size_t>(blockIdx.x) * columns;
+    auto *row4 = reinterpret_cast<Bf16x4 *>(row);
+    const uint32_t tid = threadIdx.x;
+    float vals[entries][width];
+    float local_max = -INFINITY;
+#pragma unroll
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t col = (tid + i * threads) * width;
+        if constexpr (Vectorized) {
+            Bf16x4 v;
+            if (col + width > begin && col < end) {
+                v = load_bf16x4(row4 + col / width);
+            }
+#pragma unroll
+            for (uint32_t j = 0; j < width; ++j) {
+                vals[i][j] = col + j >= begin && col + j < end ? to_float(v.v[j]) : -INFINITY;
+                local_max = fmaxf(local_max, vals[i][j]);
+            }
+        } else {
+            vals[i][0] = col >= begin && col < end ? to_float(row[col]) : -INFINITY;
+            local_max = fmaxf(local_max, vals[i][0]);
+        }
+    }
+    const float max_score = block_reduce<true>(local_max, scratch);
+    float local_sum = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < entries; ++i) {
+#pragma unroll
+        for (uint32_t j = 0; j < width; ++j) {
+            const uint32_t col = (tid + i * threads) * width + j;
+            vals[i][j] = col >= begin && col < end ? expf(vals[i][j] - max_score) : 0.0f;
+        }
+    }
+    if constexpr (Vectorized) {
+        __shared__ float4 exponents[cached_softmax_columns / 4];
+#pragma unroll
+        for (uint32_t i = 0; i < entries; ++i) {
+            exponents[tid + i * threads] = {vals[i][0], vals[i][1], vals[i][2], vals[i][3]};
+        }
+        __syncthreads();
+        // Use the original column-to-lane mapping for the FP32 sum.
+        const auto *exp_by_column = reinterpret_cast<const float *>(exponents);
+#pragma unroll
+        for (uint32_t i = 0; i < cached_softmax_columns / threads; ++i) {
+            local_sum += exp_by_column[tid + i * threads];
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0; i < entries; ++i) {
+            local_sum += vals[i][0];
+        }
+    }
+    const float sum = block_reduce<false>(local_sum, scratch);
+#pragma unroll
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t col = (tid + i * threads) * width;
+        if (col < columns) {
+            if constexpr (Vectorized) {
+                Bf16x4 v;
+#pragma unroll
+                for (uint32_t j = 0; j < width; ++j) {
+                    v.v[j] = from_float<__maca_bfloat16>(col + j >= begin && col + j < end ? vals[i][j] / sum : 0.0f);
+                }
+                store_bf16x4(row4 + col / width, v);
+            } else {
+                row[col] = from_float<__maca_bfloat16>(col >= begin && col < end ? vals[i][0] / sum : 0.0f);
+            }
+        }
+    }
+}
+
+template <class T>
+__global__ void masked_softmax(T *scores, uint32_t rows, uint32_t columns, uint32_t first_query,
+                               uint32_t first_key, uint32_t window, MetaxVisionRanges ranges) {
+    __shared__ float scratch[subgroups + 1];
+    __shared__ uint32_t vision_begin;
+    __shared__ uint32_t vision_end;
+    T *row = scores + static_cast<size_t>(blockIdx.x) * columns;
+    const uint32_t q = first_query + blockIdx.x % rows;
+    if (threadIdx.x == 0) {
+        vision_begin = 0;
+        vision_end = 0;
+        for (uint32_t i = 0; i < ranges.count; ++i) {
+            const auto range = ranges.ranges[i];
+            if (q >= range.begin && q < range.end) {
+                vision_begin = range.begin;
+                vision_end = range.end;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    float local_max = -INFINITY;
+    for (uint32_t col = threadIdx.x; col < columns; col += threads) {
+        if (visible_key(q, first_key + col, window, vision_begin, vision_end)) {
+            local_max = fmaxf(local_max, to_float(row[col]));
+        }
+    }
+    const float max_score = block_reduce<true>(local_max, scratch);
+    float local_sum = 0.0f;
+    for (uint32_t col = threadIdx.x; col < columns; col += threads) {
+        if (visible_key(q, first_key + col, window, vision_begin, vision_end)) {
+            local_sum += expf(to_float(row[col]) - max_score);
+        }
+    }
+    const float sum = block_reduce<false>(local_sum, scratch);
+    for (uint32_t col = threadIdx.x; col < columns; col += threads) {
+        const float probability = visible_key(q, first_key + col, window, vision_begin, vision_end)
+                                    ? expf(to_float(row[col]) - max_score) / sum
+                                    : 0.0f;
+        row[col] = from_float<T>(probability);
+    }
+}
+
+template <class T>
+__global__ void write_kv(const T *k, const T *v, T *key_cache, T *value_cache,
+                         const int32_t *past, size_t heads, size_t max_seq, size_t dim) {
+    const int32_t position = *past;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (position >= 0 && static_cast<size_t>(position) < max_seq && i < heads * dim) {
+        const size_t target = (i / dim * max_seq + position) * dim + i % dim;
+        key_cache[target] = k[i];
+        value_cache[target] = v[i];
+    }
+}
+
+template <class T>
+__device__ __forceinline__ void load_q_vec(const T *q, size_t dim, unsigned int lane,
+                                           float (&q_reg)[max_dims_per_lane], bool vec8) {
+    if constexpr (std::is_same_v<T, __maca_bfloat16>) {
+        if (vec8) {
+            const size_t chunks = dim / 8;
+            unsigned int idx = 0;
+            for (size_t c = lane; c < chunks; c += lanes) {
+                const Bf16x8 packed = *reinterpret_cast<const Bf16x8 *>(q + c * 8);
+#pragma unroll
+                for (unsigned int j = 0; j < 8; ++j) {
+                    q_reg[idx++] = __bfloat162float(packed.v[j]);
+                }
+            }
+            return;
+        }
+    }
+    unsigned int idx = 0;
+    for (size_t d = lane; d < dim; d += lanes) {
+        q_reg[idx++] = to_float(q[d]);
+    }
+}
+
+template <class T>
+__device__ __forceinline__ float dot_q_k(const float (&q_reg)[max_dims_per_lane], const T *k,
+                                         size_t dim, unsigned int lane, bool vec8) {
+    float dot = 0.0f;
+    if constexpr (std::is_same_v<T, __maca_bfloat16>) {
+        if (vec8) {
+            const size_t chunks = dim / 8;
+            unsigned int idx = 0;
+            for (size_t c = lane; c < chunks; c += lanes) {
+                const Bf16x8 packed = *reinterpret_cast<const Bf16x8 *>(k + c * 8);
+#pragma unroll
+                for (unsigned int j = 0; j < 8; ++j) {
+                    dot = fmaf(q_reg[idx++], __bfloat162float(packed.v[j]), dot);
+                }
+            }
+            return to_float(from_float<T>(subgroup_reduce<false>(dot)));
+        }
+    }
+    unsigned int idx = 0;
+    for (size_t d = lane; d < dim; d += lanes) {
+        dot = fmaf(q_reg[idx++], to_float(k[d]), dot);
+    }
+    return to_float(from_float<T>(subgroup_reduce<false>(dot)));
+}
+
+template <class T>
+__device__ __forceinline__ void fma_v_vec(float weight, const T *v, size_t dim, unsigned int lane,
+                                          float (&acc)[max_dims_per_lane], bool vec8) {
+    if constexpr (std::is_same_v<T, __maca_bfloat16>) {
+        if (vec8) {
+            const size_t chunks = dim / 8;
+            unsigned int idx = 0;
+            for (size_t c = lane; c < chunks; c += lanes) {
+                const Bf16x8 packed = *reinterpret_cast<const Bf16x8 *>(v + c * 8);
+#pragma unroll
+                for (unsigned int j = 0; j < 8; ++j) {
+                    acc[idx] = fmaf(weight, __bfloat162float(packed.v[j]), acc[idx]);
+                    ++idx;
+                }
+            }
+            return;
+        }
+    }
+    unsigned int idx = 0;
+    for (size_t d = lane; d < dim; d += lanes) {
+        acc[idx] = fmaf(weight, to_float(v[d]), acc[idx]);
+        ++idx;
+    }
+}
+
+__device__ __forceinline__ void store_lane_acc(float *smem, unsigned int subgroup, size_t dim,
+                                               unsigned int lane,
+                                               const float (&acc)[max_dims_per_lane],
+                                               float scale, bool vec8) {
+    if (vec8) {
+        const size_t chunks = dim / 8;
+        unsigned int idx = 0;
+        for (size_t c = lane; c < chunks; c += lanes) {
+#pragma unroll
+            for (unsigned int j = 0; j < 8; ++j) {
+                smem[subgroup * dim + c * 8 + j] = acc[idx++] * scale;
+            }
+        }
+        return;
+    }
+    unsigned int idx = 0;
+    for (size_t d = lane; d < dim; d += lanes) {
+        smem[subgroup * dim + d] = acc[idx++] * scale;
+    }
+}
+
+// Scratch layout for `heads` heads and `S = metax_decode_splits` splits:
+//   scores:      [heads, 4096]
+//   split_stats: [heads, S, 2]      (split_max, split_sum)
+//   split_out:   [heads, S, dim]
+__device__ __forceinline__ void decode_scratch_ptrs(float *scratch, size_t heads, size_t dim,
+                                                    float *&scores_buf, float *&stats_buf,
+                                                    float *&out_buf) {
+    scores_buf = scratch;
+    stats_buf = scores_buf + heads * metax_decode_shared_score_capacity;
+    out_buf = stats_buf + heads * metax_decode_splits * 2;
+}
+
+// Eager softmax normalizes one short row in FP32 and rounds each probability
+// once. At length 32 its four-wide loads put four consecutive terms in a lane.
+__device__ __forceinline__ void short_softmax(const float *scores, __maca_bfloat16 *prob, size_t length) {
+    const unsigned int lane = threadIdx.x;
+    const auto wave = static_cast<unsigned int>(warpSize);
+    if (lane < wave) {
+        const size_t count = length == 32 ? 4 : 1;
+        const size_t begin = lane * count;
+        float maximum = -INFINITY;
+        for (size_t col = begin; col < begin + count && col < length; ++col) {
+            maximum = fmaxf(maximum, scores[col]);
+        }
+        for (unsigned int offset = wave / 2; offset; offset /= 2) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(warp_mask, maximum, offset, wave));
+        }
+        float sum = 0.0f;
+        float numerator[4];
+        for (size_t i = 0; i < count && begin + i < length; ++i) {
+            numerator[i] = __expf(scores[begin + i] - maximum);
+            sum += numerator[i];
+        }
+        for (unsigned int offset = wave / 2; offset; offset /= 2) {
+            sum += __shfl_xor_sync(warp_mask, sum, offset, wave);
+        }
+        const auto reciprocal = __builtin_mxc_rcpf(sum);
+        for (size_t i = 0; i < count && begin + i < length; ++i) {
+            prob[begin + i] = from_float<__maca_bfloat16>(numerator[i] * reciprocal);
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void masked_short_softmax_bf16(__maca_bfloat16 *scores, uint32_t rows, uint32_t columns,
+                                          uint32_t first_query, uint32_t first_key, uint32_t window,
+                                          MetaxVisionRanges ranges) {
+    __shared__ float logits[metax_short_context_limit];
+    auto *row = scores + static_cast<size_t>(blockIdx.x) * columns;
+    const uint32_t q = first_query + blockIdx.x % rows;
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    for (uint32_t i = 0; i < ranges.count; ++i) {
+        const auto range = ranges.ranges[i];
+        if (q >= range.begin && q < range.end) {
+            begin = range.begin;
+            end = range.end;
+            break;
+        }
+    }
+    if (threadIdx.x < columns) {
+        const uint32_t col = threadIdx.x;
+        logits[col] = visible_key(q, first_key + col, window, begin, end) ? to_float(row[col]) : -INFINITY;
+    }
+    __syncthreads();
+    short_softmax(logits, row, columns);
+}
+
+// The MetaX BF16 PV GEMV chooses its load width from the key count.
+// Reproduce the FP32 addition order for each width before rounding to BF16.
+template <size_t VectorWidth>
+__device__ __forceinline__ float short_value_dot(const __maca_bfloat16 *prob,
+                                                 const __maca_bfloat16 *values,
+                                                 size_t visible, size_t stride) {
+    constexpr size_t group_size = VectorWidth == 2 ? 8 : 4;
+    constexpr size_t tile_size = 4 * group_size;
+    const auto term = [&](size_t col) {
+        return col < visible ? __fmul_rn(to_float(prob[col]), to_float(values[col * stride])) : 0.0f;
+    };
+    float tiles[metax_short_context_limit / tile_size]{};
+    for (size_t tile = 0; tile < visible; tile += tile_size) {
+        float groups[4];
+#pragma unroll
+        for (size_t group = 0; group < 4; ++group) {
+            const size_t first = tile + group * group_size;
+            if constexpr (VectorWidth == 4) {
+                const float pair = __fadd_rn(term(first), term(first + 1));
+                groups[group] = __fadd_rn(__fadd_rn(pair, term(first + 2)), term(first + 3));
+            } else if constexpr (VectorWidth == 2) {
+                const float a = __fadd_rn(term(first), term(first + 1));
+                const float b = __fadd_rn(term(first + 2), term(first + 3));
+                const float c = __fadd_rn(term(first + 4), term(first + 5));
+                const float d = __fadd_rn(term(first + 6), term(first + 7));
+                groups[group] = __fadd_rn(__fadd_rn(a, c), __fadd_rn(b, d));
+            } else {
+                const float even = __fadd_rn(term(first), term(first + 2));
+                const float odd = __fadd_rn(term(first + 1), term(first + 3));
+                groups[group] = __fadd_rn(even, odd);
+            }
+        }
+        if constexpr (VectorWidth == 4) {
+            tiles[tile / tile_size] = __fadd_rn(__fadd_rn(groups[0], groups[2]), __fadd_rn(groups[1], groups[3]));
+        } else {
+            tiles[tile / tile_size] = __fadd_rn(__fadd_rn(__fadd_rn(groups[0], groups[3]), groups[2]), groups[1]);
+        }
+    }
+    if constexpr (VectorWidth == 4) {
+        return __fadd_rn(__fadd_rn(__fadd_rn(tiles[0], tiles[3]), tiles[2]), tiles[1]);
+    } else if constexpr (VectorWidth == 2) {
+        return __fadd_rn(tiles[0], tiles[1]);
+    } else {
+        return __fadd_rn(__fadd_rn(tiles[0], tiles[2]), __fadd_rn(tiles[1], tiles[3]));
+    }
+}
+
+__global__ void attend_decode_short_bf16(const __maca_bfloat16 *q, const __maca_bfloat16 *key,
+                                         const __maca_bfloat16 *value, const int32_t *total,
+                                         __maca_bfloat16 *output, size_t groups, size_t max_seq,
+                                         size_t dim, size_t window) {
+    __shared__ float scores[metax_short_context_limit];
+    __shared__ __maca_bfloat16 probabilities[metax_short_context_limit];
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid % lanes;
+    const size_t head = blockIdx.x;
+    auto *out = output + head * dim;
+    const int32_t length = *total;
+    if (length <= 0 || static_cast<size_t>(length) > max_seq) {
+        for (size_t d = tid; d < dim; d += threads) {
+            out[d] = from_float<__maca_bfloat16>(0.0f);
+        }
+        return;
+    }
+    const size_t visible = window && static_cast<size_t>(length) > window ? window : length;
+    const size_t first_key = length - visible;
+    const size_t base = (head / groups * max_seq + first_key) * dim;
+    key += base;
+    value += base;
+    q += head * dim;
+    const bool vec8 = dim % 8 == 0 && reinterpret_cast<uintptr_t>(q) % 16 == 0
+                   && reinterpret_cast<uintptr_t>(key) % 16 == 0;
+    float q_reg[max_dims_per_lane]{};
+    load_q_vec(q, dim, lane, q_reg, vec8);
+    for (size_t col = tid / lanes; col < visible; col += subgroups) {
+        const float score = dot_q_k(q_reg, key + col * dim, dim, lane, vec8);
+        if (lane == 0) {
+            scores[col] = score;
+        }
+    }
+    __syncthreads();
+
+    short_softmax(scores, probabilities, visible);
+    for (size_t d = tid; d < dim; d += threads) {
+        const float sum = visible % 4 == 0 ? short_value_dot<4>(probabilities, value + d, visible, dim)
+                        : visible % 2 == 0 ? short_value_dot<2>(probabilities, value + d, visible, dim)
+                                           : short_value_dot<1>(probabilities, value + d, visible, dim);
+        out[d] = from_float<__maca_bfloat16>(sum);
+    }
+}
+
+template <class T>
+__global__ void attend_decode_stage1(const T *q, const T *key, const int32_t *total,
+                                     float *scratch, size_t heads, size_t groups, size_t max_seq,
+                                     size_t dim, size_t window) {
+    __shared__ float reduce_buf[subgroups + 1];
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid % lanes;
+    const unsigned int subgroup = tid / lanes;
+    const size_t head = blockIdx.x;
+    const size_t split = blockIdx.y;
+
+    float *scores_buf = nullptr;
+    float *stats_buf = nullptr;
+    float *out_buf = nullptr;
+    decode_scratch_ptrs(scratch, heads, dim, scores_buf, stats_buf, out_buf);
+    float *my_stats = stats_buf + (head * metax_decode_splits + split) * 2;
+
+    const int32_t length = *total;
+    if (length <= 0 || static_cast<size_t>(length) > max_seq) {
+        if (tid == 0) {
+            my_stats[0] = -INFINITY;
+            my_stats[1] = 0.0f;
+        }
+        return;
+    }
+    const size_t first_key = window && static_cast<size_t>(length) > window
+                               ? static_cast<size_t>(length) - window
+                               : 0;
+    const size_t visible = static_cast<size_t>(length) - first_key;
+    const size_t chunk = (visible + metax_decode_splits - 1) / metax_decode_splits;
+    const size_t col_begin = split * chunk < visible ? split * chunk : visible;
+    const size_t col_end = col_begin + chunk < visible ? col_begin + chunk : visible;
+
+    if (col_begin >= col_end) {
+        if (tid == 0) {
+            my_stats[0] = -INFINITY;
+            my_stats[1] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t base = (head / groups * max_seq + first_key) * dim;
+    key += base;
+    q += head * dim;
+
+    const bool vec8 = std::is_same_v<T, __maca_bfloat16> && (dim % 8 == 0)
+                   && (reinterpret_cast<uintptr_t>(q) % 16 == 0)
+                   && (reinterpret_cast<uintptr_t>(key) % 16 == 0);
+
+    float q_reg[max_dims_per_lane]{};
+    load_q_vec(q, dim, lane, q_reg, vec8);
+
+    if (visible <= metax_decode_shared_score_capacity) {
+        float *head_scores = scores_buf + head * metax_decode_shared_score_capacity;
+        float local_max = -INFINITY;
+        for (size_t col = col_begin + subgroup; col < col_end; col += subgroups) {
+            const float score = dot_q_k(q_reg, key + col * dim, dim, lane, vec8);
+            if (lane == 0) {
+                head_scores[col] = score;
+                local_max = fmaxf(local_max, score);
+            }
+        }
+        const float split_max = block_reduce<true>(local_max, reduce_buf);
+        float local_sum = 0.0f;
+        for (size_t col = col_begin + tid; col < col_end; col += threads) {
+            local_sum += expf(head_scores[col] - split_max);
+        }
+        const float split_sum = block_reduce<false>(local_sum, reduce_buf);
+        if (tid == 0) {
+            my_stats[0] = split_max;
+            my_stats[1] = split_sum;
+        }
+        return;
+    }
+
+    // Long context (> 4096 visible tokens): compute split max and sum only; stage 2 recomputes
+    // scores to preserve exact query-dtype probability rounding before V accumulation.
+    float g_max = -INFINITY;
+    float g_sum = 0.0f;
+    for (size_t col = col_begin + subgroup; col < col_end; col += subgroups) {
+        const float score = dot_q_k(q_reg, key + col * dim, dim, lane, vec8);
+        if (lane == 0) {
+            const float next_max = fmaxf(g_max, score);
+            const float rescale = g_sum > 0.0f ? expf(g_max - next_max) : 0.0f;
+            g_sum = g_sum * rescale + expf(score - next_max);
+            g_max = next_max;
+        }
+    }
+    const float split_max = block_reduce<true>(lane == 0 ? g_max : -INFINITY, reduce_buf);
+    const float subgroup_scale = (lane == 0 && g_sum > 0.0f) ? expf(g_max - split_max) : 0.0f;
+    const float split_sum = block_reduce<false>(lane == 0 ? g_sum * subgroup_scale : 0.0f, reduce_buf);
+    if (tid == 0) {
+        my_stats[0] = split_max;
+        my_stats[1] = split_sum;
+    }
+}
+
+template <class T, size_t MaxDim>
+__global__ void attend_decode_stage2(const T *q, const T *key, const T *value, const int32_t *total,
+                                     float *scratch, size_t heads, size_t groups, size_t max_seq,
+                                     size_t dim, size_t window) {
+    __shared__ float smem[subgroups * MaxDim];
+    __shared__ float global_max;
+    __shared__ float global_inv_sum;
+
+    const int32_t length = *total;
+    if (length <= 0 || static_cast<size_t>(length) > max_seq) {
+        return;
+    }
+    const size_t first_key = window && static_cast<size_t>(length) > window
+                               ? static_cast<size_t>(length) - window
+                               : 0;
+    const size_t visible = static_cast<size_t>(length) - first_key;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid % lanes;
+    const unsigned int subgroup = tid / lanes;
+    const size_t head = blockIdx.x;
+    const size_t split = blockIdx.y;
+
+    float *scores_buf = nullptr;
+    float *stats_buf = nullptr;
+    float *out_buf = nullptr;
+    decode_scratch_ptrs(scratch, heads, dim, scores_buf, stats_buf, out_buf);
+    float *my_out = out_buf + (head * metax_decode_splits + split) * dim;
+
+    const size_t chunk = (visible + metax_decode_splits - 1) / metax_decode_splits;
+    const size_t col_begin = split * chunk < visible ? split * chunk : visible;
+    const size_t col_end = col_begin + chunk < visible ? col_begin + chunk : visible;
+    if (col_begin >= col_end) {
+        for (size_t d = tid; d < dim; d += threads) {
+            my_out[d] = 0.0f;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        const float *head_stats = stats_buf + head * metax_decode_splits * 2;
+        float m = -INFINITY;
+        for (size_t s = 0; s < metax_decode_splits; ++s) {
+            m = fmaxf(m, head_stats[s * 2]);
+        }
+        float sum = 0.0f;
+        for (size_t s = 0; s < metax_decode_splits; ++s) {
+            const float ls = head_stats[s * 2 + 1];
+            if (ls > 0.0f) {
+                sum += ls * expf(head_stats[s * 2] - m);
+            }
+        }
+        global_max = m;
+        global_inv_sum = 1.0f / sum;
+    }
+    __syncthreads();
+
+    const float m = global_max;
+    const float inv_sum = global_inv_sum;
+    const size_t base = (head / groups * max_seq + first_key) * dim;
+    value += base;
+    const bool vec8_v = std::is_same_v<T, __maca_bfloat16> && (dim % 8 == 0)
+                     && (reinterpret_cast<uintptr_t>(value) % 16 == 0);
+
+    float acc[max_dims_per_lane]{};
+    if (visible <= metax_decode_shared_score_capacity) {
+        const float *head_scores = scores_buf + head * metax_decode_shared_score_capacity;
+        for (size_t col = col_begin + subgroup; col < col_end; col += subgroups) {
+            // Exact BF16 probability rounding matching Transformers eager softmax.
+            const float prob = to_float(from_float<T>(expf(head_scores[col] - m) * inv_sum));
+            fma_v_vec(prob, value + col * dim, dim, lane, acc, vec8_v);
+        }
+    } else {
+        key += base;
+        q += head * dim;
+        const bool vec8_qk = vec8_v && (reinterpret_cast<uintptr_t>(q) % 16 == 0)
+                          && (reinterpret_cast<uintptr_t>(key) % 16 == 0);
+        float q_reg[max_dims_per_lane]{};
+        load_q_vec(q, dim, lane, q_reg, vec8_qk);
+        const uint64_t mask = subgroup_mask();
+        for (size_t col = col_begin + subgroup; col < col_end; col += subgroups) {
+            const float local_score = dot_q_k(q_reg, key + col * dim, dim, lane, vec8_qk);
+            const float score = __shfl_sync(mask, local_score, 0, lanes);
+            const float prob = to_float(from_float<T>(expf(score - m) * inv_sum));
+            fma_v_vec(prob, value + col * dim, dim, lane, acc, vec8_v);
+        }
+    }
+    store_lane_acc(smem, subgroup, dim, lane, acc, 1.0f, vec8_v);
+    __syncthreads();
+    for (size_t d = tid; d < dim; d += threads) {
+        float total_d = 0.0f;
+        for (unsigned int s = 0; s < subgroups; ++s) {
+            total_d += smem[s * dim + d];
+        }
+        my_out[d] = total_d;
+    }
+}
+
+template <class T>
+__global__ void attend_decode_reduce(const int32_t *total, float *scratch, T *output,
+                                     size_t heads, size_t max_seq, size_t dim) {
+    const unsigned int tid = threadIdx.x;
+    const size_t head = blockIdx.x;
+    T *out = output + head * dim;
+
+    const int32_t length = *total;
+    if (length <= 0 || static_cast<size_t>(length) > max_seq) {
+        for (size_t d = tid; d < dim; d += threads) {
+            out[d] = from_float<T>(0.0f);
+        }
+        return;
+    }
+
+    float *scores_buf = nullptr;
+    float *stats_buf = nullptr;
+    float *out_buf = nullptr;
+    decode_scratch_ptrs(scratch, heads, dim, scores_buf, stats_buf, out_buf);
+    const float *head_out = out_buf + head * metax_decode_splits * dim;
+
+    for (size_t d = tid; d < dim; d += threads) {
+        float accum = 0.0f;
+        for (size_t s = 0; s < metax_decode_splits; ++s) {
+            accum += head_out[s * dim + d];
+        }
+        out[d] = from_float<T>(accum);
+    }
+}
+
+constexpr unsigned int paired_threads = 256;
+constexpr unsigned int paired_subgroups = paired_threads / lanes;
+// Pair adjacent query heads within the same KV group. Each split shares both K and V loads.
+constexpr size_t paired_decode_splits = 16;
+
+template <bool Max>
+__device__ __forceinline__ float2 paired_subgroup_reduce(float2 x) {
+    const auto mask = subgroup_mask();
+    for (unsigned int step = lanes / 2; step > 0; step /= 2) {
+        const auto a = __shfl_down_sync(mask, x.x, step, lanes);
+        const auto b = __shfl_down_sync(mask, x.y, step, lanes);
+        x = Max ? float2{fmaxf(x.x, a), fmaxf(x.y, b)} : float2{x.x + a, x.y + b};
+    }
+    return x;
+}
+
+template <bool Max>
+__device__ __forceinline__ float2 paired_block_reduce(float2 x, float2 *scratch) {
+    const unsigned int tid = threadIdx.x;
+    x = paired_subgroup_reduce<Max>(x);
+    if (tid % lanes == 0) {
+        scratch[tid / lanes] = x;
+    }
+    __syncthreads();
+    if (tid < lanes) {
+        constexpr float empty = Max ? -INFINITY : 0.0f;
+        x = paired_subgroup_reduce<Max>(tid < paired_subgroups ? scratch[tid] : float2{empty, empty});
+        if (tid == 0) {
+            scratch[paired_subgroups] = x;
+        }
+    }
+    __syncthreads();
+    return scratch[paired_subgroups];
+}
+
+__host__ __device__ constexpr size_t paired_decode_chunk(size_t visible) {
+    return (visible + paired_decode_splits - 1) / paired_decode_splits;
+}
+
+__device__ __forceinline__ size_t decode_visible(int32_t length, size_t max_seq, size_t window) {
+    if (length <= 0 || static_cast<size_t>(length) > max_seq) {
+        return 0;
+    }
+    return window ? min(static_cast<size_t>(length), window) : static_cast<size_t>(length);
+}
+
+struct DecodePartition {
+    size_t first, begin, count;
+};
+
+__device__ __forceinline__ DecodePartition paired_decode_partition(
+    const int32_t *total, size_t max_seq, size_t window) {
+    const int32_t length = *total;
+    const size_t visible = decode_visible(length, max_seq, window);
+    const size_t chunk = paired_decode_chunk(visible);
+    const size_t begin = min(visible, blockIdx.y * chunk);
+    return {visible ? length - visible : 0, begin, min(chunk, visible - begin)};
+}
+
+template <size_t Dim>
+__device__ __forceinline__ void paired_load_qk(
+    const __maca_bfloat16 *q, const __maca_bfloat16 *key, size_t count, float2 *scores) {
+    constexpr unsigned int vectors = Dim / (8 * lanes);
+    const unsigned int lane = threadIdx.x % lanes;
+    const unsigned int subgroup = threadIdx.x / lanes;
+    float2 queries[vectors][8];
+#pragma unroll
+    for (unsigned int v = 0; v < vectors; ++v) {
+        const size_t offset = (v * lanes + lane) * 8;
+        const auto q0 = load_bf16x8(q + offset);
+        const auto q1 = load_bf16x8(q + Dim + offset);
+#pragma unroll
+        for (unsigned int j = 0; j < 8; ++j) {
+            queries[v][j] = {to_float(q0.v[j]), to_float(q1.v[j])};
+        }
+    }
+    for (size_t i = subgroup; i < count; i += paired_subgroups) {
+        float2 dot = {0.0f, 0.0f};
+#pragma unroll
+        for (unsigned int v = 0; v < vectors; ++v) {
+            const auto k = load_bf16x8(key + i * Dim + (v * lanes + lane) * 8);
+#pragma unroll
+            for (unsigned int j = 0; j < 8; ++j) {
+                const float x = to_float(k.v[j]);
+                dot.x = fmaf(queries[v][j].x, x, dot.x);
+                dot.y = fmaf(queries[v][j].y, x, dot.y);
+            }
+        }
+        dot = paired_subgroup_reduce<false>(dot);
+        if (lane == 0) {
+            scores[i] = {to_float(from_float<__maca_bfloat16>(dot.x)), to_float(from_float<__maca_bfloat16>(dot.y))};
+        }
+    }
+    __syncthreads();
+}
+
+template <size_t Dim>
+__device__ __forceinline__ void paired_accumulate_v(
+    const __maca_bfloat16 *value, size_t count, const float2 *weights, float2 *partials, float2 *out) {
+    constexpr unsigned int vectors = Dim / (8 * lanes);
+    const unsigned int lane = threadIdx.x % lanes;
+    const unsigned int subgroup = threadIdx.x / lanes;
+    float2 accum[vectors][8]{};
+    for (size_t i = subgroup; i < count; i += paired_subgroups) {
+        const auto w = weights[i];
+#pragma unroll
+        for (unsigned int v = 0; v < vectors; ++v) {
+            const auto values = load_bf16x8(value + i * Dim + (v * lanes + lane) * 8);
+#pragma unroll
+            for (unsigned int j = 0; j < 8; ++j) {
+                const float x = to_float(values.v[j]);
+                accum[v][j].x = fmaf(w.x, x, accum[v][j].x);
+                accum[v][j].y = fmaf(w.y, x, accum[v][j].y);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned int v = 0; v < vectors; ++v) {
+#pragma unroll
+        for (unsigned int j = 0; j < 8; ++j) {
+            // Distribute consecutive vector lanes over shared-memory banks.
+            const auto d = (v * lanes + lane) * 8 + j;
+            partials[subgroup * Dim + (d ^ (d / 8))] = accum[v][j];
+        }
+    }
+    __syncthreads();
+    for (size_t d = threadIdx.x; d < Dim; d += paired_threads) {
+        float2 accum = {0.0f, 0.0f};
+#pragma unroll
+        for (unsigned int s = 0; s < paired_subgroups; ++s) {
+            const auto part = partials[s * Dim + (d ^ (d / 8))];
+            accum.x += part.x;
+            accum.y += part.y;
+        }
+        out[d] = accum;
+    }
+}
+
+struct PairedDecodeStats {
+    float2 max, sum;
+};
+
+template <size_t Dim>
+__global__ void paired_decode_qk(const __maca_bfloat16 *q, const __maca_bfloat16 *key,
+                                 const int32_t *total,
+                                 PairedDecodeStats *stats, float2 *workspace, size_t groups,
+                                 size_t max_seq, size_t window, size_t max_visible) {
+    extern __shared__ float2 scores[];
+    __shared__ float2 reduce_buf[paired_subgroups + 1];
+    const auto part = paired_decode_partition(total, max_seq, window);
+    const size_t pair = blockIdx.x;
+    const size_t slot = pair * paired_decode_splits + blockIdx.y;
+    if (part.count == 0) {
+        if (threadIdx.x == 0) {
+            stats[slot] = {{-INFINITY, -INFINITY}, {0.0f, 0.0f}};
+        }
+        return;
+    }
+
+    const size_t base = (2 * pair / groups * max_seq + part.first + part.begin) * Dim;
+    paired_load_qk<Dim>(q + pair * 2 * Dim, key + base, part.count, scores);
+    float2 local_max = {-INFINITY, -INFINITY};
+    for (size_t i = threadIdx.x; i < part.count; i += paired_threads) {
+        local_max.x = fmaxf(local_max.x, scores[i].x);
+        local_max.y = fmaxf(local_max.y, scores[i].y);
+    }
+    const auto maximum = paired_block_reduce<true>(local_max, reduce_buf);
+    float2 sum = {0.0f, 0.0f};
+    for (size_t i = threadIdx.x; i < part.count; i += paired_threads) {
+        const auto score = scores[i];
+        const float2 exponent = {expf(score.x - maximum.x), expf(score.y - maximum.y)};
+        sum.x += exponent.x;
+        sum.y += exponent.y;
+        workspace[pair * max_visible + part.begin + i] = score;
+    }
+    sum = paired_block_reduce<false>(sum, reduce_buf);
+    if (threadIdx.x == 0) {
+        stats[slot] = {maximum, sum};
+    }
+}
+
+template <size_t Dim>
+__global__ void paired_decode_pv(const __maca_bfloat16 *value, const int32_t *total,
+                                 const PairedDecodeStats *stats, const float2 *scores,
+                                 float2 *output, size_t groups, size_t max_seq, size_t window, size_t max_visible) {
+    extern __shared__ float2 probabilities[];
+    __shared__ float2 partials[paired_subgroups * Dim];
+    __shared__ float2 maxima, inverses;
+    const auto part = paired_decode_partition(total, max_seq, window);
+    if (!part.count) {
+        return;
+    }
+
+    const size_t pair = blockIdx.x;
+    const auto *pair_stats = stats + pair * paired_decode_splits;
+    if (threadIdx.x < lanes) {
+        const auto lane = threadIdx.x;
+        const auto p = lane < paired_decode_splits ? pair_stats[lane] : PairedDecodeStats{{-INFINITY, -INFINITY}, {0.0f, 0.0f}};
+        const uint64_t mask = subgroup_mask();
+        const float mx = __shfl_sync(mask, subgroup_reduce<true>(p.max.x), 0, lanes);
+        const float my = __shfl_sync(mask, subgroup_reduce<true>(p.max.y), 0, lanes);
+        const float sx = p.sum.x * expf(p.max.x - mx);
+        const float sy = p.sum.y * expf(p.max.y - my);
+        const float dx = subgroup_reduce<false>(sx);
+        const float dy = subgroup_reduce<false>(sy);
+        if (lane == 0) {
+            maxima = {mx, my};
+            inverses = {1.0f / dx, 1.0f / dy};
+        }
+    }
+    __syncthreads();
+    // Round each probability with the global normalizer before multiplying by V.
+    for (size_t i = threadIdx.x; i < part.count; i += paired_threads) {
+        const auto score = scores[pair * max_visible + part.begin + i];
+        probabilities[i] = {
+            to_float(from_float<__maca_bfloat16>(expf(score.x - maxima.x) * inverses.x)),
+            to_float(from_float<__maca_bfloat16>(expf(score.y - maxima.y) * inverses.y))};
+    }
+    __syncthreads();
+    const size_t base = (2 * pair / groups * max_seq + part.first + part.begin) * Dim;
+    paired_accumulate_v<Dim>(value + base, part.count, probabilities, partials,
+                             output + (pair * paired_decode_splits + blockIdx.y) * Dim);
+}
+
+template <size_t Dim>
+__global__ void paired_decode_reduce(const int32_t *total, size_t max_seq, size_t window,
+                                     const float2 *partials, __maca_bfloat16 *out) {
+    const size_t pair = blockIdx.x;
+    const auto *pair_out = partials + pair * paired_decode_splits * Dim;
+    const auto visible = static_cast<unsigned int>(decode_visible(*total, max_seq, window));
+    const auto chunk = static_cast<unsigned int>(paired_decode_chunk(visible));
+    const auto active_splits = visible ? (visible + chunk - 1) / chunk : 0;
+    for (size_t d = threadIdx.x; d < Dim; d += paired_threads) {
+        float2 sum = {0.0f, 0.0f};
+        for (size_t s = 0; s < active_splits; ++s) {
+            const auto p = pair_out[s * Dim + d];
+            sum.x += p.x;
+            sum.y += p.y;
+        }
+        out[(pair * 2) * Dim + d] = from_float<__maca_bfloat16>(sum.x);
+        out[(pair * 2 + 1) * Dim + d] = from_float<__maca_bfloat16>(sum.y);
+    }
+}
+
+template <size_t Dim>
+int launch_paired_decode(mcStream_t stream, const void *query, const void *key_cache, const void *value_cache,
+                         const int32_t *total, void *output, float *scratch, size_t heads, size_t groups, size_t max_seq,
+                         size_t window, size_t max_visible) {
+    // Scratch holds [pair, split] statistics, [pair, split, dim] PV partials and [pair, visible] scores.
+    const dim3 grid(heads / 2, paired_decode_splits);
+    const auto *q = static_cast<const __maca_bfloat16 *>(query);
+    const auto *key = static_cast<const __maca_bfloat16 *>(key_cache);
+    const auto *value = static_cast<const __maca_bfloat16 *>(value_cache);
+    auto *stats = reinterpret_cast<PairedDecodeStats *>(scratch);
+    auto *partials = reinterpret_cast<float2 *>(stats + heads / 2 * paired_decode_splits);
+    auto *scores = partials + heads / 2 * paired_decode_splits * Dim;
+    const auto shared = paired_decode_chunk(max_visible) * sizeof(float2);
+    paired_decode_qk<Dim><<<grid, paired_threads, shared, stream>>>(
+        q, key, total, stats, scores, groups, max_seq, window, max_visible);
+    paired_decode_pv<Dim><<<grid, paired_threads, shared, stream>>>(
+        value, total, stats, scores, partials, groups, max_seq, window, max_visible);
+    paired_decode_reduce<Dim><<<heads / 2, paired_threads, 0, stream>>>(
+        total, max_seq, window, partials, static_cast<__maca_bfloat16 *>(output));
+    return static_cast<int>(mcGetLastError());
+}
+
+template <class T>
+struct TypeTag {
+    using Type = T;
+};
+
+template <class Launch>
+int dispatch(MetaxFloat dtype, Launch launch) {
+    switch (dtype) {
+    case MetaxFloat::FP32:
+        launch(TypeTag<float>{});
+        break;
+    case MetaxFloat::FP16:
+        launch(TypeTag<__half>{});
+        break;
+    case MetaxFloat::BF16:
+        launch(TypeTag<__maca_bfloat16>{});
+        break;
+    }
+    return static_cast<int>(mcGetLastError());
+}
+
+} // namespace
+
+namespace infinilm::models::gemma4_unified {
+
+static unsigned int rms_block_width(size_t rows, size_t width, bool short_context) {
+    constexpr size_t warp_width = 64;
+    constexpr size_t max_threads = 512;
+    if (width < 4 || width % 4 != 0) {
+        return std::min<size_t>(power_of_two(width), 256);
+    }
+    const size_t dim0_pow2 = std::min(power_of_two(width / 4), max_threads);
+    const size_t dim1_pow2 = std::min(power_of_two(rows), max_threads);
+    // Match the split-wave geometry of the eager FP32 mean for short contexts.
+    const bool split_wave = short_context && width > 128 && width <= 256;
+    const size_t block_width = std::min(dim0_pow2, split_wave ? warp_width / 4 : warp_width);
+    const size_t block_height = std::min(dim1_pow2, max_threads / block_width);
+    return std::min(dim0_pow2, max_threads / block_height);
+}
+
+int metax_transpose_heads_bf16(void *stream, const void *input, void *output, size_t rows, size_t heads,
+                               size_t dim, size_t head_major_rows, bool to_head_major) {
+    const size_t vectors = dim / 8;
+    const size_t blocks = (rows * heads * vectors + threads - 1) / threads;
+    const auto *src = static_cast<const uint4 *>(input);
+    auto *dst = static_cast<uint4 *>(output);
+    const auto mc_stream = static_cast<mcStream_t>(stream);
+    if (to_head_major) {
+        transpose_heads_bf16<true><<<blocks, threads, 0, mc_stream>>>(src, dst, rows, heads, vectors, head_major_rows);
+    } else {
+        transpose_heads_bf16<false><<<blocks, threads, 0, mc_stream>>>(src, dst, rows, heads, vectors, head_major_rows);
+    }
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_rotate_bf16(void *stream, void *data, const void *positions, const void *cosines,
+                      const void *sines, size_t rows, size_t heads, size_t width, size_t table_stride) {
+    const size_t pairs = width / 2;
+    const size_t count = rows * heads * pairs;
+    rotate_bf16<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<__maca_bfloat16 *>(data), static_cast<const int64_t *>(positions),
+        static_cast<const __maca_bfloat16 *>(cosines), static_cast<const __maca_bfloat16 *>(sines),
+        count, heads, pairs, table_stride);
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_rms_norm_bf16(void *stream, const void *input, size_t tokens, size_t heads,
+                        size_t token_stride, size_t head_stride, const void *weight,
+                        void *output, size_t width, float epsilon) {
+    const size_t total_rows = tokens * heads;
+    if (!total_rows || !width) {
+        return 0;
+    }
+    const unsigned int block = rms_block_width(total_rows, width, tokens <= metax_short_context_limit);
+    rms_weighted<<<total_rows, block, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const __maca_bfloat16 *>(input), heads, token_stride, head_stride,
+        static_cast<const __maca_bfloat16 *>(weight), static_cast<__maca_bfloat16 *>(output),
+        width, 1.0f / static_cast<float>(width), epsilon);
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_fused_add_rms_norm_bf16(void *stream, void *input, void *residual, const void *weight,
+                                  size_t rows, size_t width, float epsilon) {
+    if (!rows || !width) {
+        return 0;
+    }
+    const unsigned int block = rms_block_width(rows, width, rows <= metax_short_context_limit);
+    fused_add_rms_weighted<<<rows, block, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<__maca_bfloat16 *>(input), static_cast<__maca_bfloat16 *>(residual),
+        static_cast<const __maca_bfloat16 *>(weight), width, 1.0f / static_cast<float>(width), epsilon);
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_softcap_fp32(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<float>(stream, input, output, count, cap);
+}
+
+int metax_softcap_fp16(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<__half>(stream, input, output, count, cap);
+}
+
+int metax_softcap_bf16(void *stream, const void *input, void *output, size_t count, float cap) {
+    return launch<__maca_bfloat16>(stream, input, output, count, cap);
+}
+
+int metax_cast_fp32_to_fp16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<float, __half>(stream, input, output, count);
+}
+
+int metax_cast_fp32_to_bf16(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<float, __maca_bfloat16>(stream, input, output, count);
+}
+
+int metax_cast_fp16_to_fp32(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__half, float>(stream, input, output, count);
+}
+
+int metax_cast_bf16_to_fp32(void *stream, const void *input, void *output, size_t count) {
+    return launch_cast<__maca_bfloat16, float>(stream, input, output, count);
+}
+
+int metax_geglu_tanh_packed(void *stream, MetaxFloat dtype, const void *input, void *output,
+                            size_t count, size_t width) {
+    if (dtype == MetaxFloat::BF16 && width % 4 == 0 && count > threads
+        && reinterpret_cast<uintptr_t>(input) % alignof(Bf16x4) == 0
+        && reinterpret_cast<uintptr_t>(output) % alignof(Bf16x4) == 0) {
+        const size_t vectors = count / 4;
+        geglu_tanh_bf16x4<<<(vectors + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<const Bf16x4 *>(input), static_cast<Bf16x4 *>(output), vectors, width / 4);
+        return static_cast<int>(mcGetLastError());
+    }
+    return dispatch(dtype, [&](auto tag) {
+        using T = typename decltype(tag)::Type;
+        geglu_tanh<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<const T *>(input), static_cast<T *>(output), count, width);
+    });
+}
+
+int metax_add_and_scale(void *stream, MetaxFloat dtype, const void *a, const void *b,
+                        const void *scale, void *output, size_t count) {
+    return dispatch(dtype, [&](auto tag) {
+        using T = typename decltype(tag)::Type;
+        add_scale<<<(count + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<const T *>(a), static_cast<const T *>(b), static_cast<const T *>(scale),
+            static_cast<T *>(output), count);
+    });
+}
+
+int metax_masked_softmax(void *stream, MetaxFloat dtype, void *scores, uint32_t heads, uint32_t rows,
+                         uint32_t columns, uint32_t first_query, uint32_t first_key, uint32_t window,
+                         MetaxVisionRanges ranges) {
+    if (dtype == MetaxFloat::BF16 && columns <= metax_short_context_limit) {
+        masked_short_softmax_bf16<<<heads * rows, metax_short_context_limit, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<__maca_bfloat16 *>(scores), rows, columns, first_query, first_key, window, ranges);
+        return static_cast<int>(mcGetLastError());
+    }
+    if (dtype == MetaxFloat::BF16 && columns <= cached_softmax_columns) {
+        const auto mc_stream = static_cast<mcStream_t>(stream);
+        auto *data = static_cast<__maca_bfloat16 *>(scores);
+        if (columns > 512 && columns % 4 == 0 && reinterpret_cast<uintptr_t>(scores) % alignof(Bf16x4) == 0) {
+            masked_softmax_cached_bf16<true><<<heads * rows, threads, 0, mc_stream>>>(
+                data, rows, columns, first_query, first_key, window, ranges);
+        } else {
+            masked_softmax_cached_bf16<false><<<heads * rows, threads, 0, mc_stream>>>(
+                data, rows, columns, first_query, first_key, window, ranges);
+        }
+        return static_cast<int>(mcGetLastError());
+    }
+    return dispatch(dtype, [&](auto tag) {
+        using T = typename decltype(tag)::Type;
+        masked_softmax<<<heads * rows, threads, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<T *>(scores), rows, columns, first_query, first_key, window, ranges);
+    });
+}
+
+bool metax_fused_post_norm_supported(size_t width) {
+    return width >= 4 && width <= 8192 && width % 4 == 0;
+}
+
+int metax_fused_post_norm_bf16(void *stream, const void *input, void *residual, const void *post_weight,
+                               const void *next_weight, const void *scale, void *output,
+                               size_t rows, size_t width, float epsilon, float next_epsilon) {
+    const auto block = rms_block_width(rows, width, rows <= metax_short_context_limit);
+    const auto launch_kernel = [&](auto scaled) {
+        const auto aligned = (reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(residual)
+                              | reinterpret_cast<uintptr_t>(post_weight) | reinterpret_cast<uintptr_t>(next_weight)
+                              | reinterpret_cast<uintptr_t>(output)) % alignof(Bf16x4) == 0;
+        if (width == 3840 && aligned) {
+            const auto launch_fast = [&](auto block_tag) {
+                constexpr unsigned int block_size = decltype(block_tag)::value;
+                fused_post_norm_3840<decltype(scaled)::value, block_size>
+                    <<<rows, block_size, 0, static_cast<mcStream_t>(stream)>>>(
+                        static_cast<const Bf16x4 *>(input), static_cast<Bf16x4 *>(residual),
+                        static_cast<const Bf16x4 *>(post_weight), static_cast<const Bf16x4 *>(next_weight),
+                        static_cast<const __maca_bfloat16 *>(scale), static_cast<Bf16x4 *>(output),
+                        epsilon, next_epsilon);
+            };
+            switch (block) {
+            case 512:
+                launch_fast(std::integral_constant<unsigned int, 512>{});
+                return;
+            case 256:
+                launch_fast(std::integral_constant<unsigned int, 256>{});
+                return;
+            case 128:
+                launch_fast(std::integral_constant<unsigned int, 128>{});
+                return;
+            case 64:
+                launch_fast(std::integral_constant<unsigned int, 64>{});
+                return;
+            default:
+                break;
+            }
+        }
+        fused_post_norm_residual_next_norm<decltype(scaled)::value>
+            <<<rows, block, width * sizeof(__maca_bfloat16), static_cast<mcStream_t>(stream)>>>(
+                static_cast<const __maca_bfloat16 *>(input), static_cast<__maca_bfloat16 *>(residual),
+                static_cast<const Bf16x4 *>(post_weight), static_cast<const Bf16x4 *>(next_weight),
+                static_cast<const __maca_bfloat16 *>(scale), static_cast<Bf16x4 *>(output),
+                width, 1.0f / static_cast<float>(width), epsilon, next_epsilon);
+    };
+    if (scale) {
+        launch_kernel(std::true_type{});
+    } else {
+        launch_kernel(std::false_type{});
+    }
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_decode_qkv_norm_rope_write_kv_bf16(
+    void *stream, const void *packed, const void *q_weight, const void *k_weight,
+    const void *cosines, const void *sines, const int64_t *positions, const int32_t *past,
+    void *q_out, void *key_cache, void *value_cache, size_t query_heads, size_t kv_heads,
+    size_t max_seq, size_t dim, size_t table_stride, bool share_kv, float epsilon) {
+    const bool short_context = max_seq <= metax_short_context_limit;
+    const auto query_lanes = rms_block_width(query_heads, dim, short_context);
+    const auto kv_lanes = rms_block_width(kv_heads, dim, short_context);
+    const auto block_width = std::max(query_lanes, kv_lanes);
+    decode_qkv_norm_rope_write_kv_bf16<<<query_heads + 2 * kv_heads, block_width,
+                                         block_width * sizeof(float), static_cast<mcStream_t>(stream)>>>(
+        static_cast<const __maca_bfloat16 *>(packed), static_cast<const __maca_bfloat16 *>(q_weight),
+        static_cast<const __maca_bfloat16 *>(k_weight), static_cast<const __maca_bfloat16 *>(cosines),
+        static_cast<const __maca_bfloat16 *>(sines), positions, past, static_cast<__maca_bfloat16 *>(q_out),
+        static_cast<__maca_bfloat16 *>(key_cache), static_cast<__maca_bfloat16 *>(value_cache),
+        query_heads, kv_heads, max_seq, dim, table_stride, share_kv, 1.0f / static_cast<float>(dim), epsilon,
+        query_lanes, kv_lanes);
+    return static_cast<int>(mcGetLastError());
+}
+
+int metax_decode_write_kv(void *stream, MetaxFloat dtype, const void *k, const void *v, void *key_cache,
+                          void *value_cache, const int32_t *past, size_t heads, size_t max_seq, size_t dim) {
+    return dispatch(dtype, [&](auto tag) {
+        using T = typename decltype(tag)::Type;
+        write_kv<<<(heads * dim + threads - 1) / threads, threads, 0, static_cast<mcStream_t>(stream)>>>(
+            static_cast<const T *>(k), static_cast<const T *>(v), static_cast<T *>(key_cache),
+            static_cast<T *>(value_cache), past, heads, max_seq, dim);
+    });
+}
+
+static bool can_pair_decode(MetaxFloat dtype, size_t groups, size_t dim, size_t max_visible) {
+    return dtype == MetaxFloat::BF16 && groups % 2 == 0 && (dim == 256 || dim == 512)
+        && max_visible <= metax_decode_shared_score_capacity;
+}
+
+size_t metax_decode_workspace(MetaxFloat dtype, size_t heads, size_t groups, size_t max_seq,
+                              size_t dim, size_t window) {
+    if (dtype == MetaxFloat::BF16 && max_seq <= metax_short_context_limit) {
+        return 0;
+    }
+    const size_t max_visible = window ? std::min(max_seq, window) : max_seq;
+    const size_t fallback = metax_decode_shared_score_capacity + metax_decode_splits * (2 + dim);
+    if (can_pair_decode(dtype, groups, dim, max_visible)) {
+        // Reserve enough for the scalar-load path if a recorded operand resolves to an unaligned address.
+        const size_t paired = paired_decode_splits * (2 + dim) + max_visible;
+        return heads * std::max(fallback, paired);
+    }
+    return heads * fallback;
+}
+
+int metax_decode_attention(void *stream, MetaxFloat dtype, const void *query, const void *key_cache,
+                           const void *value_cache, const int32_t *total, void *output, float *scratch,
+                           size_t heads, size_t groups, size_t max_seq, size_t dim, size_t window) {
+    const dim3 split_grid(static_cast<unsigned int>(heads), static_cast<unsigned int>(metax_decode_splits));
+    const auto mc_stream = static_cast<mcStream_t>(stream);
+    if (dtype == MetaxFloat::BF16 && max_seq <= metax_short_context_limit) {
+        attend_decode_short_bf16<<<heads, threads, 0, mc_stream>>>(
+            static_cast<const __maca_bfloat16 *>(query), static_cast<const __maca_bfloat16 *>(key_cache),
+            static_cast<const __maca_bfloat16 *>(value_cache), total, static_cast<__maca_bfloat16 *>(output),
+            groups, max_seq, dim, window);
+        return static_cast<int>(mcGetLastError());
+    }
+    const size_t max_visible = window ? std::min(max_seq, window) : max_seq;
+    if (can_pair_decode(dtype, groups, dim, max_visible)
+        && (reinterpret_cast<uintptr_t>(query) | reinterpret_cast<uintptr_t>(key_cache)
+            | reinterpret_cast<uintptr_t>(value_cache))
+                   % alignof(Bf16x8)
+               == 0) {
+        const auto launch = dim == 256 ? launch_paired_decode<256> : launch_paired_decode<512>;
+        return launch(mc_stream, query, key_cache, value_cache, total, output, scratch, heads, groups, max_seq,
+                      window, max_visible);
+    }
+    return dispatch(dtype, [&](auto tag) {
+        using T = typename decltype(tag)::Type;
+        attend_decode_stage1<<<split_grid, threads, 0, mc_stream>>>(
+            static_cast<const T *>(query), static_cast<const T *>(key_cache),
+            total, scratch, heads, groups, max_seq, dim, window);
+        if (dim <= 256) {
+            attend_decode_stage2<T, 256><<<split_grid, threads, 0, mc_stream>>>(
+                static_cast<const T *>(query), static_cast<const T *>(key_cache),
+                static_cast<const T *>(value_cache), total, scratch, heads, groups, max_seq, dim, window);
+        } else {
+            attend_decode_stage2<T, 512><<<split_grid, threads, 0, mc_stream>>>(
+                static_cast<const T *>(query), static_cast<const T *>(key_cache),
+                static_cast<const T *>(value_cache), total, scratch, heads, groups, max_seq, dim, window);
+        }
+        attend_decode_reduce<<<static_cast<unsigned int>(heads), threads, 0, mc_stream>>>(
+            total, scratch, static_cast<T *>(output), heads, max_seq, dim);
+    });
+}
+
+bool metax_patch_linear_bf16(void *stream, const void *input, const void *weight, const void *bias,
+                             void *output, size_t rows, size_t input_width, size_t output_width) {
+    auto &cached = patch_linear_handle();
+    std::lock_guard<std::mutex> lock(cached.mutex);
+    PatchLinearPlan plan;
+    check_blaslt(mcblasLtMatmulDescCreate(&plan.operation, MCBLAS_COMPUTE_32F, MACA_R_32F), "setting the precision");
+    const auto transpose = MCBLAS_OP_T;
+    const auto epilogue = MCBLASLT_EPILOGUE_BIAS;
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)), "setting the weight transpose");
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)), "setting the bias epilogue");
+    check_blaslt(mcblasLtMatmulDescSetAttribute(plan.operation, MCBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "setting the bias");
+
+    // Column-major views of the row-major input, weight and output compute Y^T = W X^T.
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.weight, MACA_R_16BF, input_width, output_width, input_width), "setting the weight layout");
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.input, MACA_R_16BF, input_width, rows, input_width), "setting the input layout");
+    check_blaslt(mcblasLtMatrixLayoutCreate(&plan.output, MACA_R_16BF, output_width, rows, output_width), "setting the output layout");
+    check_blaslt(mcblasLtMatmulPreferenceCreate(&plan.preference), "setting the algorithm preference");
+    const size_t workspace_size = 0;
+    check_blaslt(mcblasLtMatmulPreferenceSetAttribute(plan.preference, MCBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                      &workspace_size, sizeof(workspace_size)),
+                 "setting the workspace limit");
+    mcblasLtMatmulHeuristicResult_t candidate{};
+    int found = 0;
+    const auto status = mcblasLtMatmulAlgoGetHeuristic(cached.handle, plan.operation, plan.weight, plan.input,
+                                                       plan.output, plan.output, plan.preference, 1, &candidate, &found);
+    if (status == MCBLAS_STATUS_NOT_SUPPORTED || (status == MCBLAS_STATUS_SUCCESS && found == 0)) {
+        return false;
+    }
+    check_blaslt(status, "selecting the algorithm");
+    const float one = 1.0f, zero = 0.0f;
+    check_blaslt(mcblasLtMatmul(cached.handle, plan.operation, &one, weight, plan.weight, input, plan.input, &zero,
+                                output, plan.output, output, plan.output, &candidate.algo, nullptr, 0,
+                                static_cast<mcStream_t>(stream)),
+                 "submitting the projection");
+    return true;
+}
+
+} // namespace infinilm::models::gemma4_unified

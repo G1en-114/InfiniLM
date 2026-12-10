@@ -29,7 +29,49 @@ local MUSA_ROOT =
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
 local TORCH_LIB = os.getenv("TORCH_LIB")
+local MACA_ROOT = os.getenv("MACA_PATH")
 set_toolchains("gcc")
+
+rule("infinilm.maca")
+    set_extensions(".maca")
+    after_load(function (target)
+        local sources = target:sourcebatches()["infinilm.maca"]
+        for _, sourcefile in ipairs(sources.sourcefiles) do
+            table.insert(target:objectfiles(), target:objectfile(sourcefile))
+        end
+    end)
+    on_buildcmd_file(function (target, batchcmds, sourcefile, opt)
+        local sdk = os.getenv("MACA_PATH")
+        local objectfile = target:objectfile(sourcefile)
+        batchcmds:mkdir(path.directory(objectfile))
+        batchcmds:vrunv(path.join(sdk, "mxgpu_llvm", "bin", "mxcc"), {
+            "-x", "maca", "-std=c++17", "-O2", "-fPIC", "-I" .. path.join(sdk, "include"),
+            "-c", sourcefile, "-o", objectfile
+        })
+        batchcmds:add_depfiles(sourcefile, path.join(path.directory(sourcefile), "gemma4_unified_metax.hpp"))
+        batchcmds:set_depmtime(os.mtime(objectfile))
+        batchcmds:set_depcache(target:dependfile(objectfile))
+    end)
+rule_end()
+
+local function add_gemma4_device_ops()
+    local model = "csrc/models/gemma4_unified/"
+    local defines = {}
+    if MACA_ROOT and os.isfile(path.join(MACA_ROOT, "mxgpu_llvm", "bin", "mxcc")) then
+        add_rules("infinilm.maca")
+        add_files(model .. "gemma4_unified_metax.maca")
+        table.insert(defines, "INFINILM_GEMMA4_METAX_KERNELS")
+        add_linkdirs(path.join(MACA_ROOT, "lib"))
+        add_links("mcruntime", "mccompiler", "mcblasLt")
+    end
+    if os.isfile(path.join(INFINI_ROOT, "include", "infini", "rt", "ascend", "runtime_.h"))
+        and os.isfile(path.join(ASCEND_ROOT, "include", "aclnnop", "aclnn_layer_norm.h")) then
+        add_files(model .. "gemma4_unified_ascend.cpp")
+        table.insert(defines, "INFINILM_GEMMA4_ASCEND_OPS")
+        add_links("opapi", "nnopbase", "ascendcl")
+    end
+    add_files(model .. "gemma4_unified_device_ops.cpp", {defines = defines})
+end
 
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for
@@ -85,7 +127,12 @@ target("infinilm_runtime")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
-    add_defines("USE_INFINIRT_GRAPH")
+    on_load(function (target)
+        local header = path.join(INFINI_ROOT, "include", "infini", "rt", "generated.h")
+        if os.isfile(header) and (io.readfile(header) or ""):find("StreamBeginCapture", 1, true) then
+            target:add("defines", "USE_INFINIRT_GRAPH")
+        end
+    end)
     if not is_plat("windows") then
         add_cxflags("-fPIC")
     end
@@ -144,8 +191,9 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_device_ops.cpp|models/gemma4_unified/gemma4_unified_ascend.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    add_gemma4_device_ops()
 
     set_installdir("python")
     on_install(function (target)
@@ -153,6 +201,26 @@ target("_infinilm")
         os.cp(target:targetfile(), target:installdir())
     end)
 
+target_end()
+
+target("test_gemma4_unified_config")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_includedirs("csrc")
+    add_files("test/models/gemma4_unified/test_config.cpp")
+    add_files("csrc/models/gemma4_unified/gemma4_unified_config.cpp")
+target_end()
+
+target("test_gemma4_unified_attention")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_deps("infinilm_runtime")
+    add_includedirs("csrc")
+    add_files("test/models/gemma4_unified/test_attention.cpp")
+    add_files("csrc/models/gemma4_unified/gemma4_unified_attention.cpp")
+    add_gemma4_device_ops()
 target_end()
 
 target("test_rank_barrier")
